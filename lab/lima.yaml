@@ -17,7 +17,8 @@ disk: "30GiB"
 
 mountType: "virtiofs"
 mounts:
-  - location: "/Users/nelsondelgado/Desktop/aegis-guard"
+  # `make vm-start` overrides this with $(CURDIR) so any clone path works out of the box.
+  - location: "~"
     mountPoint: "/workspace/aegis-guard"
     writable: true
 

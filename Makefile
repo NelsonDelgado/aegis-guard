@@ -48,7 +48,7 @@ vm-start:
 	@if $(LIMACTL) list -q | grep -qx "$(VM_NAME)"; then \
 		$(LIMACTL) start "$(VM_NAME)"; \
 	else \
-		$(LIMACTL) start --tty=false --name="$(VM_NAME)" lab/lima.yaml; \
+		$(LIMACTL) start --tty=false --name="$(VM_NAME)" --set='.mounts[0].location="$(CURDIR)"' lab/lima.yaml; \
 	fi
 
 vm-stop:
