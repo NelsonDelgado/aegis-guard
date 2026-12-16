@@ -1,0 +1,66 @@
+# Lima VM configuration for AegisGuard Linux Lab
+# Optimized for macOS (Intel x86_64 and Apple Silicon) using Apple Virtualization.framework (vz)
+# Sized for an 8 GB RAM host (3 GiB guest RAM, 4 vCPUs).
+
+vmType: "vz"
+os: "Linux"
+
+images:
+  - location: "https://cloud-images.ubuntu.com/releases/24.04/release/ubuntu-24.04-server-cloudimg-amd64.img"
+    arch: "x86_64"
+  - location: "https://cloud-images.ubuntu.com/releases/24.04/release/ubuntu-24.04-server-cloudimg-arm64.img"
+    arch: "aarch64"
+
+cpus: 4
+memory: "3GiB"
+disk: "30GiB"
+
+mountType: "virtiofs"
+mounts:
+  - location: "/Users/nelsondelgado/Desktop/aegis-guard"
+    mountPoint: "/workspace/aegis-guard"
+    writable: true
+
+# Disable containerd to save RAM and boot time (we build natively on the Linux kernel)
+containerd:
+  system: false
+  user: false
+
+# Forward the target-app TCP server port if needed from host tools
+portForwards:
+  - guestPort: 7777
+    hostPort: 7777
+
+provision:
+  - mode: system
+    script: |
+      #!/usr/bin/env bash
+      set -euxo pipefail
+      if [ -x /workspace/aegis-guard/lab/setup-vm.sh ]; then
+        bash /workspace/aegis-guard/lab/setup-vm.sh --system
+      fi
+  - mode: user
+    script: |
+      #!/usr/bin/env bash
+      set -euxo pipefail
+      if [ -x /workspace/aegis-guard/lab/setup-vm.sh ]; then
+        bash /workspace/aegis-guard/lab/setup-vm.sh --user
+      fi
+
+probes:
+  - description: "AegisGuard workspace mounted"
+    script: |
+      #!/usr/bin/env bash
+      test -f /workspace/aegis-guard/Makefile
+    hint: "Check virtiofs mount for /workspace/aegis-guard"
+  - description: "Clang/LLVM and GDB installed"
+    script: |
+      #!/usr/bin/env bash
+      command -v clang++ >/dev/null && command -v gdb >/dev/null
+    hint: "Run: bash /workspace/aegis-guard/lab/setup-vm.sh"
+
+message: |
+  AegisGuard Linux Lab VM is ready!
+  Workspace mounted at: /workspace/aegis-guard
+  Note: If `cat /sys/kernel/security/lsm` does not yet include `bpf`,
+  restart the VM once with: `limactl stop aegis && limactl start aegis`.

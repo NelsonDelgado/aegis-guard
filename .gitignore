@@ -1,0 +1,33 @@
+# Build artifacts
+build/
+target/
+*.o
+*.a
+*.so
+*.ko
+*.mod
+*.mod.c
+*.mod.o
+*.order
+*.symvers
+.*.cmd
+.tmp_versions/
+Module.symvers
+
+# Phase 0 binaries
+target-app/client/aegis-client
+target-app/client/aegis-client.patched
+redteam-suite/mem-reader/mem-reader
+redteam-suite/elf-patcher/elf-patcher
+
+# Logs & temporary test artifacts
+*.log
+*.tmp
+*.bak
+
+# macOS & IDE files
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*~
