@@ -48,7 +48,7 @@ flowchart TD
 The full six-phase plan is in [`docs/plan.md`](docs/plan.md).
 
 - [x] Phase 0: Lima Ubuntu 24.04 lab VM with BPF LSM enabled, C++20/Rust target app, and baseline Red Team PoCs (`mem-reader`, `elf-patcher`)
-- [ ] Phase 1: Userspace anti-tamper (`runtime-guard`: `.text` SHA-256, breakpoint scan, anti-debug, `LD_PRELOAD` and GOT checks)
+- [x] Phase 1: Userspace anti-tamper (`runtime-guard`: `.text` SHA-256, breakpoint scan, anti-debug, `LD_PRELOAD` and GOT checks) + `ld-preload-hook` PoC
 - [ ] Phase 2: Compiler obfuscation (LLVM CFF and string encryption pass) and custom bytecode VM
 - [ ] Phase 3: Ring-0 process protection with eBPF LSM in Rust (`aya`) and telemetry daemon
 - [ ] Phase 4: Linux Kernel Module (LKM) for VMA and shellcode injection inspection
@@ -66,12 +66,16 @@ aegis-guard/
 │   ├── lima.yaml             # Ubuntu 24.04 Linux VM definition (Apple Virtualization.framework / vz)
 │   └── setup-vm.sh           # Provisions Clang/LLVM 18, Rust, kernel headers, bpftool, GDB+pwndbg & BPF LSM
 ├── target-app/
-│   ├── client/               # C++20 TCP terminal client (clean ELF baseline)
+│   ├── client/               # C++20 TCP terminal client (baseline + runtime-guard protected builds)
 │   └── server/               # Rust + Tokio authoritative TCP server
+├── protector/
+│   └── runtime-guard/        # Phase 1 static anti-tamper library + post-link ELF SHA-256 stamper
 └── redteam-suite/
     ├── mem-reader/           # Phase 0 PoC: external memory read/write (/proc/<pid>/mem & process_vm_rw)
     ├── elf-patcher/          # Phase 0 PoC: static ELF .text function patching
-    └── test_phase0.sh        # Automated Phase 0 baseline validation script
+    ├── ld-preload-hook/      # Phase 1 PoC: libc send() interposition via LD_PRELOAD (normal & stealth)
+    ├── test_phase0.sh        # Automated Phase 0 baseline validation script
+    └── test_phase1.sh        # Automated Phase 1 runtime-guard validation script
 ```
 
 ## Quick start (macOS host to Linux VM)
@@ -101,13 +105,14 @@ make vm-status
 
 Check that `bpf` appears in `/sys/kernel/security/lsm` (for example, `lockdown,capability,landlock,yama,apparmor,bpf`).
 
-### 3. Build and validate Phase 0 inside the VM
+### 3. Build and run validation inside the VM
 
 ```bash
 make vm-shell
 # Inside the VM (/workspace/aegis-guard):
 make build
 make test-phase0
+make test-phase1
 ```
 
 To run the server and client interactively, open two VM terminals:
@@ -120,11 +125,13 @@ make run-server
 make run-client
 ```
 
-## Phase 0 baseline results
+## Validation results (Phases 0 and 1)
 
-Results measured against the unprotected target binary before adding userspace or kernel defenses:
+Results measured against the unprotected baseline binary (`aegis-client-baseline`) versus the Phase 1 protected binary (`aegis-client` with `runtime-guard`):
 
-| Attack vector | Tool | Result on unprotected binary | Planned defense phase |
-| :--- | :--- | :--- | :--- |
-| External memory read/write (`/proc/<pid>/mem`) | `redteam-suite/mem-reader` | Succeeded. Changed `HP` from `100` to `9999` and `SCORE` from `0` to `133700` in live memory. | Phase 3 (eBPF LSM) |
-| Static ELF `.text` patching (`verify_license_key`) | `redteam-suite/elf-patcher` | Succeeded. Patched the prologue to `mov eax, 1; ret`, bypassing the license check and unlocking the `+500` VIP bonus. | Phase 1 (`.text` hash) and Phase 2 (LLVM/VM) |
+| Attack vector | Tool | Unprotected baseline | Phase 1 (`runtime-guard`) | Remaining defense phase |
+| :--- | :--- | :--- | :--- | :--- |
+| Static ELF `.text` patching (`verify_license_key`) | `redteam-suite/elf-patcher` | Succeeded (`+500` VIP bonus unlocked) | Blocked (exit 42, `TEXT_HASH`) | Phase 2 (LLVM/VM hardening) |
+| `LD_PRELOAD` and libc `send()` hooking (normal and stealth) | `redteam-suite/ld-preload-hook` | Succeeded (intercepted outbound TCP) | Blocked (exit 42, `LD_PRELOAD` and `SYMBOL_HOOK`) | Phase 4 (LKM allowlist) |
+| GDB attach and `0xCC` software breakpoint | `gdb` (`break verify_license_key`) | Succeeded | Blocked (exit 42, `TEXT_HASH`, `BREAKPOINT`, and `DEBUGGER`) | Phase 3 (eBPF LSM blocks attach) |
+| External memory read/write (`/proc/<pid>/mem`) | `redteam-suite/mem-reader` | Succeeded (`HP` to `9999`, `SCORE` to `133700`) | Still possible from outside the process | Phase 3 (eBPF LSM) |

@@ -1,6 +1,10 @@
 #include "game_state.hpp"
 #include "protocol.hpp"
 
+#ifdef AEGIS_ENABLE_RUNTIME_GUARD
+#include "aegis_guard.h"
+#endif
+
 #include <unistd.h>
 
 #include <algorithm>
@@ -109,6 +113,7 @@ void print_help() {
               << "  status             Show local memory state + query server state\n"
               << "  local              Show only local memory state (reflects external /proc/pid/mem edits)\n"
               << "  info               Print PID and key memory addresses for GDB/RE lab\n"
+              << "  guard              Run userspace runtime-guard integrity & anti-debug checks\n"
               << "  shoot              Fire at arena target (updates local & server state)\n"
               << "  reload             Reload ammo to 10\n"
               << "  heal               Heal +20 HP\n"
@@ -118,9 +123,35 @@ void print_help() {
               << "  quit               Exit game\n";
 }
 
+bool enforce_runtime_guard(bool verbose) {
+#ifdef AEGIS_ENABLE_RUNTIME_GUARD
+    AegisGuardReport report{};
+    uint32_t flags = aegis_guard_check_all(&report);
+    if (verbose || flags != AEGIS_OK) {
+        aegis_guard_print_report(&report);
+    }
+    if (flags != AEGIS_OK) {
+        g_player_state.is_verified = 0;
+        std::cerr << "[AEGIS-GUARD] Execution blocked due to tampering (exit 42).\n";
+        return false;
+    }
+    return true;
+#else
+    if (verbose) {
+        std::cout << "[AEGIS-GUARD] Disabled in unprotected baseline build.\n";
+    }
+    return true;
+#endif
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
+#ifdef AEGIS_ENABLE_RUNTIME_GUARD
+    aegis_guard_register_critical_fn(reinterpret_cast<const void*>(&verify_license_key));
+    aegis_guard_register_critical_fn(reinterpret_cast<const void*>(&can_shoot));
+#endif
+
     std::string host = "127.0.0.1";
     uint16_t port = 7777;
     std::string player = "agent0";
@@ -136,7 +167,12 @@ int main(int argc, char** argv) {
             player = argv[++i];
         } else if (arg == "--info") {
             show_info_on_start = true;
+        } else if (arg == "--guard-status") {
+            return enforce_runtime_guard(true) ? 0 : 42;
         } else if (arg == "--check-license" && i + 1 < argc) {
+            if (!enforce_runtime_guard(false)) {
+                return 42;
+            }
             // Offline mode used to quickly test static ELF patching of verify_license_key()
             const char* key = argv[++i];
             int ok = verify_license_key(key);
@@ -150,9 +186,14 @@ int main(int argc, char** argv) {
         } else if (arg == "--help" || arg == "-h") {
             std::cout << "Usage: " << argv[0]
                       << " [--host 127.0.0.1] [--port 7777] [--player name] [--info]\n"
-                      << "       " << argv[0] << " --check-license <KEY>\n";
+                      << "       " << argv[0] << " --check-license <KEY>\n"
+                      << "       " << argv[0] << " --guard-status\n";
             return 0;
         }
+    }
+
+    if (!enforce_runtime_guard(false)) {
+        return 42;
     }
 
     aegis::TcpClient client;
@@ -207,6 +248,10 @@ int main(int argc, char** argv) {
             print_local_state();
         } else if (cmd == "info") {
             print_debug_info();
+        } else if (cmd == "guard") {
+            if (!enforce_runtime_guard(true)) {
+                return 42;
+            }
         } else if (cmd == "status") {
             print_local_state();
             client.send_line("STATUS");
@@ -214,6 +259,9 @@ int main(int argc, char** argv) {
                 std::cout << "[SERVER] " << *resp << "\n";
             }
         } else if (cmd == "shoot") {
+            if (!enforce_runtime_guard(false)) {
+                return 42;
+            }
             if (!can_shoot(&g_player_state)) {
                 std::cout << "[LOCAL] Cannot shoot (check HP, AMMO, VERIFIED).\n";
                 continue;
@@ -257,6 +305,9 @@ int main(int argc, char** argv) {
             g_player_state.pos_y += dy;
             print_local_state();
         } else if (cmd == "unlock") {
+            if (!enforce_runtime_guard(false)) {
+                return 42;
+            }
             std::string key;
             iss >> key;
             if (verify_license_key(key.c_str()) == 1) {

@@ -1,0 +1,58 @@
+#ifndef AEGIS_GUARD_H
+#define AEGIS_GUARD_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Bitmask flags returned by aegis_guard_* checks */
+#define AEGIS_OK                 0u
+#define AEGIS_TAMPER_UNSEALED    (1u << 0)
+#define AEGIS_TAMPER_TEXT_HASH   (1u << 1)
+#define AEGIS_TAMPER_BREAKPOINT  (1u << 2)
+#define AEGIS_TAMPER_DEBUGGER    (1u << 3)
+#define AEGIS_TAMPER_LD_PRELOAD  (1u << 4)
+#define AEGIS_TAMPER_SYMBOL_HOOK (1u << 5)
+#define AEGIS_TAMPER_TIMING      (1u << 6)
+
+typedef struct {
+    uint32_t flags;
+    uint8_t  computed_text_hash[32];
+    uint8_t  expected_text_hash[32];
+    uint64_t text_vaddr;
+    uint64_t text_size;
+    uint64_t baseline_traps;
+    uint64_t live_traps;
+    int32_t  tracer_pid;
+    uint64_t timing_ns;
+    char     detail[256];
+} AegisGuardReport;
+
+/* Register a critical function address to inspect for prologue software breakpoints */
+void aegis_guard_register_critical_fn(const void *fn_ptr);
+
+/* Individual anti-tamper checks */
+uint32_t aegis_guard_check_text_integrity(AegisGuardReport *report);
+uint32_t aegis_guard_check_breakpoints(AegisGuardReport *report);
+uint32_t aegis_guard_check_debugger(AegisGuardReport *report);
+uint32_t aegis_guard_check_preload_and_got(AegisGuardReport *report);
+uint32_t aegis_guard_check_timing(AegisGuardReport *report);
+
+/* Run all Phase 1 userspace anti-tamper checks and populate report */
+uint32_t aegis_guard_check_all(AegisGuardReport *report);
+
+/* Helper utilities */
+void aegis_guard_format_hash(const uint8_t hash[32], char hex_out[65]);
+void aegis_guard_print_report(const AegisGuardReport *report);
+
+/* Copies the live computed .text SHA-256 hash (used later by Phase 5 Remote Attestation) */
+int aegis_guard_get_text_hash(uint8_t out_hash[32]);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* AEGIS_GUARD_H */

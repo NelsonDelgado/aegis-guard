@@ -9,8 +9,8 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT_DIR}"
 
 SERVER_BIN="./target-app/server/target/debug/aegis-server"
-CLIENT_BIN="./target-app/client/aegis-client"
-PATCHED_BIN="./target-app/client/aegis-client.patched"
+CLIENT_BIN="./target-app/client/aegis-client-baseline"
+PATCHED_BIN="./target-app/client/aegis-client-baseline.patched"
 MEM_READER="./redteam-suite/mem-reader/mem-reader"
 ELF_PATCHER="./redteam-suite/elf-patcher/elf-patcher"
 

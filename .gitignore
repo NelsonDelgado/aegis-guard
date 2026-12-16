@@ -14,11 +14,15 @@ target/
 .tmp_versions/
 Module.symvers
 
-# Phase 0 binaries
+# Phase 0 & 1 binaries
 target-app/client/aegis-client
 target-app/client/aegis-client.patched
+target-app/client/aegis-client-baseline
+target-app/client/aegis-client-baseline.patched
+protector/runtime-guard/aegis-stamp
 redteam-suite/mem-reader/mem-reader
 redteam-suite/elf-patcher/elf-patcher
+redteam-suite/ld-preload-hook/libhook.so
 
 # Logs & temporary test artifacts
 *.log
