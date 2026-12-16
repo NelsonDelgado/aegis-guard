@@ -50,7 +50,7 @@ The full six-phase plan is in [`docs/plan.md`](docs/plan.md).
 - [x] Phase 0: Lima Ubuntu 24.04 lab VM with BPF LSM enabled, C++20/Rust target app, and baseline Red Team PoCs (`mem-reader`, `elf-patcher`)
 - [x] Phase 1: Userspace anti-tamper (`runtime-guard`: `.text` SHA-256, breakpoint scan, anti-debug, `LD_PRELOAD` and GOT checks) + `ld-preload-hook` PoC
 - [x] Phase 2: Compiler obfuscation (LLVM 18 CFF, opaque predicates, and string encryption pass) and 18-opcode randomized Bytecode VM
-- [ ] Phase 3: Ring-0 process protection with eBPF LSM in Rust (`aya`) and telemetry daemon
+- [x] Phase 3: Ring-0 process protection with eBPF LSM in Rust (`aya`: `ptrace_access_check`, `file_open`, `task_kill`) and real-time RingBuf telemetry daemon
 - [ ] Phase 4: Linux Kernel Module (LKM) for VMA and shellcode injection inspection
 - [ ] Phase 5: Cryptographic remote attestation (kernel, bytecode VM, and server)
 - [ ] Phase 6: Red vs. Blue evaluation matrix, Ghidra reverse-engineering comparison, and threat model
@@ -73,13 +73,19 @@ aegis-guard/
 │   ├── runtime-guard/        # Phase 1 static anti-tamper library + post-link ELF SHA-256 stamper
 │   ├── llvm-pass/            # Phase 2 LLVM 18 plugin (Control Flow Flattening, opaque predicates, string encryption)
 │   └── bytecode-vm/          # Phase 2 18-opcode randomized Bytecode VM compiler and C interpreter
+├── kernel-guard/
+│   ├── common/               # Phase 3 shared no_std ABI types (RingBuf events & kernel stats)
+│   ├── ebpf-lsm/             # Phase 3 Rust/Aya eBPF LSM hooks (ptrace_access_check, file_open, task_kill)
+│   ├── daemon/               # Phase 3 privileged Rust daemon (BPF maps, RingBuf alerts, Unix control socket)
+│   └── scripts/              # Kernel BTF struct offset generator (/sys/kernel/btf/vmlinux)
 └── redteam-suite/
     ├── mem-reader/           # Phase 0 PoC: external memory read/write (/proc/<pid>/mem & process_vm_rw)
     ├── elf-patcher/          # Phase 0 PoC: static ELF .text function patching
     ├── ld-preload-hook/      # Phase 1 PoC: libc send() interposition via LD_PRELOAD (normal & stealth)
     ├── test_phase0.sh        # Automated Phase 0 baseline validation script
     ├── test_phase1.sh        # Automated Phase 1 runtime-guard validation script
-    └── test_phase2.sh        # Automated Phase 2 LLVM pass and Bytecode VM validation script
+    ├── test_phase2.sh        # Automated Phase 2 LLVM pass and Bytecode VM validation script
+    └── test_phase3.sh        # Automated Phase 3 Ring-0 eBPF LSM validation script
 ```
 
 ## Quick start (macOS host to Linux VM)
@@ -118,6 +124,7 @@ make build
 make test-phase0
 make test-phase1
 make test-phase2
+make test-phase3
 ```
 
 To run the server and client interactively, open two VM terminals:
@@ -130,15 +137,16 @@ make run-server
 make run-client
 ```
 
-## Validation results (Phases 0 to 2)
+## Validation results (Phases 0 to 3)
 
-Results measured against the unprotected baseline binary (`aegis-client-baseline`) versus the protected binary (`aegis-client` with `runtime-guard`, LLVM obfuscation pass, and Bytecode VM). See [`docs/re-comparison.md`](docs/re-comparison.md) for disassembly and string metrics.
+Results measured against the unprotected baseline binary (`aegis-client-baseline`) versus the protected stack (`aegis-client` with `runtime-guard`, LLVM obfuscation pass, Bytecode VM, and Ring-0 eBPF LSM `aegis-daemon`). See [`docs/re-comparison.md`](docs/re-comparison.md) for disassembly and string metrics.
 
-| Attack vector or RE check | Tool | Unprotected baseline | Phase 1 + Phase 2 protected | Remaining defense phase |
+| Attack vector or RE check | Tool | Unprotected baseline | Phases 1 to 3 protected | Remaining defense phase |
 | :--- | :--- | :--- | :--- | :--- |
 | Static ELF `.text` patching (`verify_license_key`) | `redteam-suite/elf-patcher` | Succeeded (`+500` VIP bonus unlocked) | Blocked (exit 42, `TEXT_HASH`) | Covered |
 | Plaintext secret extraction (`AEGIS-PRO-2026` and banners) | `strings` / Ghidra | Plaintext visible in `.rodata` (3/3 hits) | 0 plaintext hits (LLVM string encryption + VM bytecode) | Covered |
 | Static CFG recovery (`can_shoot`, `verify_license_key`) | `objdump` / Ghidra | Simple linear loops (`11` and `36` insns) | Flattened state machines (`75` and `78` insns) + `632`-insn randomized VM | Covered |
 | `LD_PRELOAD` and libc `send()` hooking (normal and stealth) | `redteam-suite/ld-preload-hook` | Succeeded (intercepted outbound TCP) | Blocked (exit 42, `LD_PRELOAD` and `SYMBOL_HOOK`) | Phase 4 (LKM allowlist) |
-| GDB attach and `0xCC` software breakpoint | `gdb` (`break verify_license_key`) | Succeeded | Blocked (exit 42, `TEXT_HASH`, `BREAKPOINT`, and `DEBUGGER`) | Phase 3 (eBPF LSM blocks attach) |
-| External memory read/write (`/proc/<pid>/mem`) | `redteam-suite/mem-reader` | Succeeded (`HP` to `9999`, `SCORE` to `133700`) | Still possible from outside the process | Phase 3 (eBPF LSM) |
+| External `/proc/<pid>/mem` and `/proc/<pid>/maps` access | `redteam-suite/mem-reader` | Succeeded (`HP` to `9999`, `SCORE` to `133700`) | Blocked in Ring 0 (`EPERM` via `lsm/file_open` + RingBuf alert) | Covered |
+| `process_vm_readv()` and live `gdb -p` attach | `process_vm_readv` / `gdb -p` | Succeeded | Blocked in Ring 0 (`EPERM` via `lsm/ptrace_access_check` + RingBuf alert) | Covered |
+| External `SIGSTOP` process freeze | `kill -STOP` | Succeeded | Blocked in Ring 0 (`EPERM` via `lsm/task_kill` + RingBuf alert) | Covered |

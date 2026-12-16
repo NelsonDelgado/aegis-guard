@@ -14,7 +14,7 @@ target/
 .tmp_versions/
 Module.symvers
 
-# Phase 0, 1 & 2 generated artifacts
+# Phase 0, 1, 2 & 3 generated artifacts
 target-app/client/aegis-client
 target-app/client/aegis-client.patched
 target-app/client/aegis-client-baseline
@@ -22,6 +22,7 @@ target-app/client/aegis-client-baseline.patched
 protector/runtime-guard/aegis-stamp
 protector/llvm-pass/libAegisObfuscator.so
 protector/bytecode-vm/include/vm_generated.h
+kernel-guard/ebpf-lsm/src/btf_offsets.rs
 redteam-suite/mem-reader/mem-reader
 redteam-suite/elf-patcher/elf-patcher
 redteam-suite/ld-preload-hook/libhook.so

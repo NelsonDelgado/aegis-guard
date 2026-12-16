@@ -45,6 +45,7 @@ setup_system() {
     libbpf-dev \
     zlib1g-dev \
     libssl-dev \
+    zstd \
     netcat-openbsd \
     "linux-headers-$(uname -r)" \
     linux-tools-common \
@@ -102,6 +103,16 @@ setup_user() {
   export PATH="${HOME}/.cargo/bin:${PATH}"
   rustup toolchain install nightly --profile minimal
   rustup component add rust-src --toolchain nightly
+
+  # Install prebuilt bpf-linker for Rust/Aya eBPF compilation
+  if [ ! -x "${HOME}/.cargo/bin/bpf-linker" ]; then
+    log "Installing bpf-linker v0.13.0 for Aya eBPF..."
+    ARCH_TRIPLE="$(uname -m)-unknown-linux-musl"
+    curl -fsSL "https://github.com/aya-rs/bpf-linker/releases/download/v0.13.0/bpf-linker-${ARCH_TRIPLE}.tar.zst" -o /tmp/bpf-linker.tar.zst \
+      && tar --zstd -xf /tmp/bpf-linker.tar.zst -C "${HOME}/.cargo/bin" \
+      && rm -f /tmp/bpf-linker.tar.zst \
+      || log "WARNING: bpf-linker download skipped; install manually before Phase 3."
+  fi
 
   # Install pwndbg (lightweight GDB enhancement for Phase 0+ RE) if not already installed
   if [ ! -d "${HOME}/.local/share/pwndbg" ]; then

@@ -1,0 +1,30 @@
+[package]
+name = "aegis-ebpf"
+version = "0.1.0"
+edition = "2021"
+description = "AegisGuard Phase 3 eBPF LSM Ring-0 process protection hooks (Rust/Aya)"
+
+[dependencies]
+aegis-common = { path = "../common" }
+aya-ebpf = "0.3"
+
+[[bin]]
+name = "aegis-ebpf"
+path = "src/main.rs"
+
+[profile.release]
+lto = true
+opt-level = 3
+codegen-units = 1
+panic = "abort"
+
+[profile.dev]
+opt-level = 3
+debug = 2
+debug-assertions = false
+overflow-checks = false
+lto = false
+panic = "abort"
+incremental = false
+codegen-units = 1
+rpath = false

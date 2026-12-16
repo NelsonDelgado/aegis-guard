@@ -40,10 +40,17 @@ MEM_READER_BIN  := redteam-suite/mem-reader/mem-reader
 ELF_PATCHER_BIN := redteam-suite/elf-patcher/elf-patcher
 HOOK_SO         := redteam-suite/ld-preload-hook/libhook.so
 
+BTF_OFFSETS_RS  := kernel-guard/ebpf-lsm/src/btf_offsets.rs
+EBPF_MANIFEST   := kernel-guard/ebpf-lsm/Cargo.toml
+EBPF_OBJ        := kernel-guard/ebpf-lsm/target/bpfel-unknown-none/release/aegis-ebpf
+DAEMON_MANIFEST := kernel-guard/daemon/Cargo.toml
+DAEMON_BIN      := kernel-guard/daemon/target/debug/aegis-daemon
+
 .PHONY: help vm-start vm-stop vm-restart vm-shell vm-status vm-delete \
         build build-runtime-guard build-llvm-pass build-bytecode-vm \
         build-client-baseline build-client build-server build-redteam \
-        run-server run-client test-phase0 test-phase1 test-phase2 clean
+        build-ebpf build-daemon build-kernel-guard \
+        run-server run-client run-daemon test-phase0 test-phase1 test-phase2 test-phase3 clean
 
 help:
 	@echo "AegisGuard — Makefile targets:"
@@ -57,12 +64,14 @@ help:
 	@echo "    make vm-delete     Delete Lima VM '$(VM_NAME)'"
 	@echo ""
 	@echo "  [Linux Guest — Build & Run]"
-	@echo "    make build         Build full Phase 0–2 stack (LLVM pass, Bytecode VM, runtime-guard, clients, server, Red Team)"
+	@echo "    make build         Build full Phase 0–3 stack (LLVM pass, Bytecode VM, runtime-guard, eBPF LSM, daemon, target-app, Red Team)"
 	@echo "    make run-server    Run authoritative Rust TCP server on 127.0.0.1:7777"
 	@echo "    make run-client    Run protected C++20 terminal client connecting to 127.0.0.1:7777"
+	@echo "    make run-daemon    Run privileged Ring-0 eBPF LSM daemon (requires sudo)"
 	@echo "    make test-phase0   Run Phase 0 validation (memory tamper + static patch on unprotected baseline)"
 	@echo "    make test-phase1   Run Phase 1 validation (runtime-guard vs. elf-patcher, LD_PRELOAD, GDB)"
 	@echo "    make test-phase2   Run Phase 2 validation (LLVM CFF, String Encryption, Bytecode VM randomization)"
+	@echo "    make test-phase3   Run Phase 3 validation (Ring-0 eBPF LSM blocking mem-reader, gdb, process_vm_readv)"
 	@echo "    make clean         Remove compiled binaries and build artifacts"
 
 # ---------------------------------------------------------------------------
@@ -93,9 +102,9 @@ vm-delete:
 	$(LIMACTL) delete -f "$(VM_NAME)"
 
 # ---------------------------------------------------------------------------
-# Linux Guest build targets (Phase 0 + Phase 1 + Phase 2)
+# Linux Guest build targets (Phase 0 + Phase 1 + Phase 2 + Phase 3)
 # ---------------------------------------------------------------------------
-build: build-runtime-guard build-llvm-pass build-bytecode-vm build-client-baseline build-client build-server build-redteam
+build: build-runtime-guard build-llvm-pass build-bytecode-vm build-client-baseline build-client build-server build-redteam build-kernel-guard
 
 # --- Phase 1: runtime-guard ---
 build-runtime-guard: $(GUARD_LIB) $(GUARD_STAMP)
@@ -175,20 +184,45 @@ $(HOOK_SO): redteam-suite/ld-preload-hook/src/hook.c
 	@echo "[build] Compiling redteam-suite/ld-preload-hook/libhook.so..."
 	$(CC) $(CFLAGS) -shared -fPIC redteam-suite/ld-preload-hook/src/hook.c -ldl -o $@
 
+# --- Phase 3: Ring-0 eBPF LSM (Rust/Aya) + Telemetry Daemon ---
+build-kernel-guard: build-ebpf build-daemon
+
+$(BTF_OFFSETS_RS): kernel-guard/scripts/gen_btf_offsets.sh
+	@echo "[build] Generating kernel BTF struct offsets ($(BTF_OFFSETS_RS))..."
+	bash kernel-guard/scripts/gen_btf_offsets.sh $@
+
+build-ebpf: $(BTF_OFFSETS_RS)
+	@echo "[build] Compiling Phase 3 eBPF LSM programs (Rust nightly + bpf-linker)..."
+	PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) +nightly build \
+		--manifest-path $(EBPF_MANIFEST) \
+		--target bpfel-unknown-none \
+		-Z build-std=core \
+		--release
+
+build-daemon:
+	@echo "[build] Compiling Phase 3 userspace Rust daemon (aegis-daemon)..."
+	$(CARGO) build --manifest-path $(DAEMON_MANIFEST)
+
 run-server: build-server
 	./$(SERVER_BIN)
 
 run-client: build-client
 	./$(CLIENT_BIN)
 
+run-daemon: build-kernel-guard
+	sudo ./$(DAEMON_BIN) --ebpf $(EBPF_OBJ)
+
 test-phase0: build-client-baseline build-server build-redteam
 	bash redteam-suite/test_phase0.sh
 
-test-phase1: build
+test-phase1: build-runtime-guard build-llvm-pass build-bytecode-vm build-client-baseline build-client build-server build-redteam
 	bash redteam-suite/test_phase1.sh
 
-test-phase2: build
+test-phase2: build-runtime-guard build-llvm-pass build-bytecode-vm build-client-baseline build-client build-server build-redteam
 	bash redteam-suite/test_phase2.sh
+
+test-phase3: build
+	bash redteam-suite/test_phase3.sh
 
 clean:
 	rm -f $(GUARD_OBJS) $(GUARD_LIB) $(GUARD_STAMP) \
@@ -197,3 +231,5 @@ clean:
 	      $(CLIENT_BIN) $(CLIENT_BIN).patched \
 	      $(MEM_READER_BIN) $(ELF_PATCHER_BIN) $(HOOK_SO)
 	$(CARGO) clean --manifest-path $(SERVER_MANIFEST) 2>/dev/null || true
+	$(CARGO) clean --manifest-path $(EBPF_MANIFEST) 2>/dev/null || true
+	$(CARGO) clean --manifest-path $(DAEMON_MANIFEST) 2>/dev/null || true
