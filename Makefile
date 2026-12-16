@@ -10,6 +10,8 @@ ifeq ($(origin CC),default)
 CC := clang
 endif
 AR ?= ar
+PYTHON ?= python3
+LLVM_CONFIG ?= llvm-config
 CARGO ?= $(shell command -v cargo 2>/dev/null || echo $(HOME)/.cargo/bin/cargo)
 
 CXXFLAGS := -std=c++20 -O1 -g -fno-inline -Wall -Wextra -Wpedantic
@@ -19,6 +21,15 @@ GUARD_DIR       := protector/runtime-guard
 GUARD_LIB       := $(GUARD_DIR)/libruntime_guard.a
 GUARD_STAMP     := $(GUARD_DIR)/aegis-stamp
 GUARD_OBJS      := $(GUARD_DIR)/src/sha256.o $(GUARD_DIR)/src/runtime_guard.o
+
+LLVM_PASS_DIR   := protector/llvm-pass
+LLVM_PASS_SO    := $(LLVM_PASS_DIR)/libAegisObfuscator.so
+
+VM_DIR          := protector/bytecode-vm
+VM_COMPILER     := $(VM_DIR)/tools/vm_compiler.py
+VM_GEN_HDR      := $(VM_DIR)/include/vm_generated.h
+VM_OBJ          := $(VM_DIR)/src/aegis_vm.o
+VM_LIB          := $(VM_DIR)/libaegis_vm.a
 
 CLIENT_BASELINE := target-app/client/aegis-client-baseline
 CLIENT_BIN      := target-app/client/aegis-client
@@ -30,8 +41,9 @@ ELF_PATCHER_BIN := redteam-suite/elf-patcher/elf-patcher
 HOOK_SO         := redteam-suite/ld-preload-hook/libhook.so
 
 .PHONY: help vm-start vm-stop vm-restart vm-shell vm-status vm-delete \
-        build build-runtime-guard build-client-baseline build-client build-server build-redteam \
-        run-server run-client test-phase0 test-phase1 clean
+        build build-runtime-guard build-llvm-pass build-bytecode-vm \
+        build-client-baseline build-client build-server build-redteam \
+        run-server run-client test-phase0 test-phase1 test-phase2 clean
 
 help:
 	@echo "AegisGuard — Makefile targets:"
@@ -45,11 +57,12 @@ help:
 	@echo "    make vm-delete     Delete Lima VM '$(VM_NAME)'"
 	@echo ""
 	@echo "  [Linux Guest — Build & Run]"
-	@echo "    make build         Build runtime-guard, baseline & protected clients, server, and Red Team PoCs"
+	@echo "    make build         Build full Phase 0–2 stack (LLVM pass, Bytecode VM, runtime-guard, clients, server, Red Team)"
 	@echo "    make run-server    Run authoritative Rust TCP server on 127.0.0.1:7777"
 	@echo "    make run-client    Run protected C++20 terminal client connecting to 127.0.0.1:7777"
 	@echo "    make test-phase0   Run Phase 0 validation (memory tamper + static patch on unprotected baseline)"
 	@echo "    make test-phase1   Run Phase 1 validation (runtime-guard vs. elf-patcher, LD_PRELOAD, GDB)"
+	@echo "    make test-phase2   Run Phase 2 validation (LLVM CFF, String Encryption, Bytecode VM randomization)"
 	@echo "    make clean         Remove compiled binaries and build artifacts"
 
 # ---------------------------------------------------------------------------
@@ -80,10 +93,11 @@ vm-delete:
 	$(LIMACTL) delete -f "$(VM_NAME)"
 
 # ---------------------------------------------------------------------------
-# Linux Guest build targets (Phase 0 + Phase 1)
+# Linux Guest build targets (Phase 0 + Phase 1 + Phase 2)
 # ---------------------------------------------------------------------------
-build: build-runtime-guard build-client-baseline build-client build-server build-redteam
+build: build-runtime-guard build-llvm-pass build-bytecode-vm build-client-baseline build-client build-server build-redteam
 
+# --- Phase 1: runtime-guard ---
 build-runtime-guard: $(GUARD_LIB) $(GUARD_STAMP)
 
 $(GUARD_DIR)/src/sha256.o: $(GUARD_DIR)/src/sha256.c $(GUARD_DIR)/src/sha256.h
@@ -100,6 +114,30 @@ $(GUARD_STAMP): $(GUARD_DIR)/tools/aegis_stamp.c $(GUARD_DIR)/src/sha256.c $(GUA
 	@echo "[build] Compiling $(GUARD_STAMP)..."
 	$(CC) $(CFLAGS) $(GUARD_DIR)/tools/aegis_stamp.c $(GUARD_DIR)/src/sha256.c -o $@
 
+# --- Phase 2: LLVM 18 Obfuscation Pass Plugin ---
+build-llvm-pass: $(LLVM_PASS_SO)
+
+$(LLVM_PASS_SO): $(LLVM_PASS_DIR)/src/AegisObfuscator.cpp
+	@echo "[build] Compiling LLVM 18 Obfuscation Pass ($(LLVM_PASS_SO))..."
+	$(CXX) -shared -fPIC $$($(LLVM_CONFIG) --cxxflags) -Wall -Wextra -Wno-unused-parameter \
+		$(LLVM_PASS_DIR)/src/AegisObfuscator.cpp -o $@
+
+# --- Phase 2: Custom Bytecode VM ---
+build-bytecode-vm: $(VM_LIB)
+
+$(VM_GEN_HDR): $(VM_COMPILER)
+	@echo "[build] Compiling Bytecode VM programs with randomized opcodes..."
+	$(PYTHON) $(VM_COMPILER) --out $@
+
+$(VM_OBJ): $(VM_DIR)/src/aegis_vm.c $(VM_DIR)/include/aegis_vm.h $(VM_GEN_HDR) $(LLVM_PASS_SO)
+	@echo "[build] Compiling Bytecode VM interpreter with LLVM Obfuscation Pass..."
+	$(CC) $(CFLAGS) -fpass-plugin=$(LLVM_PASS_SO) -I $(VM_DIR)/include -c $(VM_DIR)/src/aegis_vm.c -o $@
+
+$(VM_LIB): $(VM_OBJ)
+	@echo "[build] Archiving $(VM_LIB)..."
+	$(AR) rcs $@ $^
+
+# --- Target App: Baseline & Protected Clients + Server ---
 build-client-baseline: $(CLIENT_BASELINE)
 
 $(CLIENT_BASELINE): target-app/client/src/main.cpp target-app/client/src/protocol.hpp target-app/client/src/game_state.hpp
@@ -108,10 +146,13 @@ $(CLIENT_BASELINE): target-app/client/src/main.cpp target-app/client/src/protoco
 
 build-client: $(CLIENT_BIN)
 
-$(CLIENT_BIN): target-app/client/src/main.cpp target-app/client/src/protocol.hpp target-app/client/src/game_state.hpp $(GUARD_LIB) $(GUARD_STAMP)
-	@echo "[build] Compiling Phase 1 protected client ($(CLIENT_BIN))..."
-	$(CXX) $(CXXFLAGS) -DAEGIS_ENABLE_RUNTIME_GUARD -I target-app/client/src -I $(GUARD_DIR)/include \
-		target-app/client/src/main.cpp $(GUARD_LIB) -ldl -o $@
+$(CLIENT_BIN): target-app/client/src/main.cpp target-app/client/src/protocol.hpp target-app/client/src/game_state.hpp \
+               $(GUARD_LIB) $(GUARD_STAMP) $(LLVM_PASS_SO) $(VM_LIB)
+	@echo "[build] Compiling Phase 1+2 protected client (LLVM CFF + String Encryption + Bytecode VM + Runtime-Guard)..."
+	$(CXX) $(CXXFLAGS) -DAEGIS_ENABLE_RUNTIME_GUARD -DAEGIS_ENABLE_BYTECODE_VM \
+		-fpass-plugin=$(LLVM_PASS_SO) \
+		-I target-app/client/src -I $(GUARD_DIR)/include -I $(VM_DIR)/include \
+		target-app/client/src/main.cpp $(VM_LIB) $(GUARD_LIB) -ldl -o $@
 	@echo "[build] Sealing $(CLIENT_BIN) .text SHA-256 stamp..."
 	./$(GUARD_STAMP) $@
 
@@ -119,6 +160,7 @@ build-server:
 	@echo "[build] Compiling target-app/server (Rust + Tokio)..."
 	$(CARGO) build --manifest-path $(SERVER_MANIFEST)
 
+# --- Red Team Suite ---
 build-redteam: $(MEM_READER_BIN) $(ELF_PATCHER_BIN) $(HOOK_SO)
 
 $(MEM_READER_BIN): redteam-suite/mem-reader/src/main.c
@@ -145,8 +187,12 @@ test-phase0: build-client-baseline build-server build-redteam
 test-phase1: build
 	bash redteam-suite/test_phase1.sh
 
+test-phase2: build
+	bash redteam-suite/test_phase2.sh
+
 clean:
 	rm -f $(GUARD_OBJS) $(GUARD_LIB) $(GUARD_STAMP) \
+	      $(LLVM_PASS_SO) $(VM_GEN_HDR) $(VM_OBJ) $(VM_LIB) \
 	      $(CLIENT_BASELINE) $(CLIENT_BASELINE).patched \
 	      $(CLIENT_BIN) $(CLIENT_BIN).patched \
 	      $(MEM_READER_BIN) $(ELF_PATCHER_BIN) $(HOOK_SO)

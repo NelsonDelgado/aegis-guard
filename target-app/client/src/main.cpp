@@ -5,6 +5,10 @@
 #include "aegis_guard.h"
 #endif
 
+#ifdef AEGIS_ENABLE_BYTECODE_VM
+#include "aegis_vm.h"
+#endif
+
 #include <unistd.h>
 
 #include <algorithm>
@@ -33,15 +37,25 @@ aegis::PlayerState g_player_state = {
     0    // vip_unlocked
 };
 
-// Critical conditional verification function marked for future LLVM Pass + Bytecode VM protection.
-// In Phase 0 baseline, patching this function in the ELF binary (e.g., via Ghidra or elf-patcher)
-// trivially bypasses the VIP bonus gate.
+// Critical conditional verification function protected by Phase 2 LLVM Pass + Bytecode VM.
+// In baseline builds, plaintext comparison makes static patching and key extraction trivial.
+// In Phase 2 builds, validation executes inside the custom Bytecode VM with randomized opcodes.
 __attribute__((noinline, used, annotate("aegis_protect")))
 int verify_license_key(const char* key) {
     if (key == nullptr) {
         return 0;
     }
-    // Simple deterministic check over a secret key ("AEGIS-PRO-2026")
+#ifdef AEGIS_ENABLE_BYTECODE_VM
+    if (key[0] == '\0') {
+        return 0;
+    }
+    int vm_ok = aegis_vm_verify_license(key);
+    if (vm_ok == 1) {
+        return 1;
+    }
+    return 0;
+#else
+    // Unprotected baseline: plaintext check against "AEGIS-PRO-2026"
     const char* expected = "AEGIS-PRO-2026";
     size_t i = 0;
     while (expected[i] != '\0' && key[i] != '\0') {
@@ -51,13 +65,33 @@ int verify_license_key(const char* key) {
         ++i;
     }
     return (expected[i] == '\0' && key[i] == '\0') ? 1 : 0;
+#endif
 }
 
-// Another small helper kept non-inlined so its symbol is clear in Ghidra/GDB.
+// Protected helper with explicit control flow branches and an encrypted string literal.
+// Demonstrates both LLVM Control Flow Flattening (CFF) and Compile-Time String Encryption.
 __attribute__((noinline, used, annotate("aegis_protect")))
 int can_shoot(const aegis::PlayerState* st) {
-    if (!st) return 0;
-    return (st->player_hp > 0 && st->ammo > 0 && st->is_verified != 0) ? 1 : 0;
+    if (!st) {
+        return 0;
+    }
+    if (st->player_hp <= 0) {
+        return 0;
+    }
+    if (st->ammo <= 0) {
+        return 0;
+    }
+    if (st->is_verified == 0) {
+        return 0;
+    }
+    return 1;
+}
+
+// Protected diagnostic tag used to verify compile-time string encryption (absent from `strings`).
+__attribute__((noinline, used, annotate("aegis_protect")))
+void print_protected_banner(int mode) {
+    const char* tag = (mode == 0) ? "AEGIS-PROTECTED-SESSION-V2" : "AEGIS-VIP-VAULT-VERIFIED";
+    std::printf("[AEGIS-OBF] %s\n", tag);
 }
 
 } // extern "C"
@@ -114,6 +148,7 @@ void print_help() {
               << "  local              Show only local memory state (reflects external /proc/pid/mem edits)\n"
               << "  info               Print PID and key memory addresses for GDB/RE lab\n"
               << "  guard              Run userspace runtime-guard integrity & anti-debug checks\n"
+              << "  token <hex_nonce>  Compute integrity attestation token inside Bytecode VM\n"
               << "  shoot              Fire at arena target (updates local & server state)\n"
               << "  reload             Reload ammo to 10\n"
               << "  heal               Heal +20 HP\n"
@@ -168,7 +203,37 @@ int main(int argc, char** argv) {
         } else if (arg == "--info") {
             show_info_on_start = true;
         } else if (arg == "--guard-status") {
-            return enforce_runtime_guard(true) ? 0 : 42;
+            bool ok = enforce_runtime_guard(true);
+            if (ok) {
+                print_protected_banner(0);
+            }
+            return ok ? 0 : 42;
+        } else if (arg == "--vm-token" && i + 1 < argc) {
+            if (!enforce_runtime_guard(false)) {
+                return 42;
+            }
+#ifdef AEGIS_ENABLE_BYTECODE_VM
+            uint64_t nonce = std::strtoull(argv[++i], nullptr, 0);
+            uint8_t hash[32] = {0};
+            uint64_t flags = 0;
+#ifdef AEGIS_ENABLE_RUNTIME_GUARD
+            if (aegis_guard_get_text_hash(hash) != 0) {
+                flags = 1;
+            }
+#endif
+            uint64_t h0 = 0, h1 = 0;
+            std::memcpy(&h0, hash, sizeof(h0));
+            std::memcpy(&h1, hash + 8, sizeof(h1));
+            uint64_t tok = aegis_vm_compute_token(nonce, h0, h1, flags);
+            std::printf("VM_SEED=0x%08x NONCE=0x%016llx TOKEN=0x%016llx\n",
+                        aegis_vm_get_build_seed(),
+                        static_cast<unsigned long long>(nonce),
+                        static_cast<unsigned long long>(tok));
+            return 0;
+#else
+            std::cerr << "[client] Bytecode VM disabled in baseline build.\n";
+            return 1;
+#endif
         } else if (arg == "--check-license" && i + 1 < argc) {
             if (!enforce_runtime_guard(false)) {
                 return 42;
@@ -177,6 +242,7 @@ int main(int argc, char** argv) {
             const char* key = argv[++i];
             int ok = verify_license_key(key);
             if (ok) {
+                print_protected_banner(1);
                 std::cout << "LICENSE_VALID: VIP bonus unlocked!\n";
                 return 0;
             } else {
@@ -187,7 +253,8 @@ int main(int argc, char** argv) {
             std::cout << "Usage: " << argv[0]
                       << " [--host 127.0.0.1] [--port 7777] [--player name] [--info]\n"
                       << "       " << argv[0] << " --check-license <KEY>\n"
-                      << "       " << argv[0] << " --guard-status\n";
+                      << "       " << argv[0] << " --guard-status\n"
+                      << "       " << argv[0] << " --vm-token <HEX_NONCE>\n";
             return 0;
         }
     }
@@ -252,6 +319,29 @@ int main(int argc, char** argv) {
             if (!enforce_runtime_guard(true)) {
                 return 42;
             }
+        } else if (cmd == "token") {
+            if (!enforce_runtime_guard(false)) {
+                return 42;
+            }
+#ifdef AEGIS_ENABLE_BYTECODE_VM
+            std::string nonce_str;
+            iss >> nonce_str;
+            uint64_t nonce = nonce_str.empty() ? 0x12345678ULL : std::strtoull(nonce_str.c_str(), nullptr, 0);
+            uint8_t hash[32] = {0};
+#ifdef AEGIS_ENABLE_RUNTIME_GUARD
+            aegis_guard_get_text_hash(hash);
+#endif
+            uint64_t h0 = 0, h1 = 0;
+            std::memcpy(&h0, hash, sizeof(h0));
+            std::memcpy(&h1, hash + 8, sizeof(h1));
+            uint64_t tok = aegis_vm_compute_token(nonce, h0, h1, 0);
+            std::printf("[AEGIS-VM] seed=0x%08x nonce=0x%016llx token=0x%016llx\n",
+                        aegis_vm_get_build_seed(),
+                        static_cast<unsigned long long>(nonce),
+                        static_cast<unsigned long long>(tok));
+#else
+            std::cout << "[AEGIS-VM] Disabled in baseline build.\n";
+#endif
         } else if (cmd == "status") {
             print_local_state();
             client.send_line("STATUS");
