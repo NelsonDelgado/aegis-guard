@@ -1,184 +1,199 @@
-# Project Plan: AegisGuard — Anti-Tamper & Kernel Anti-Cheat on Linux
+# AegisGuard implementation plan
 
-An integrated educational security engineering project combining **binary protection and reverse-engineering resistance** (concepts from **Denuvo**) with **kernel-level application security** (concepts from **Riot Vanguard**), built and validated in a controlled environment against a self-authored target application on Linux.
+AegisGuard is an educational Linux security engineering project combining binary protection and reverse-engineering resistance (concepts from Denuvo) with Ring-0 process protection (concepts from Riot Vanguard). Every defense and attack is built and tested against a self-authored client-server application inside isolated Linux VMs.
 
 > [!IMPORTANT]
-> **Ethical & Safety Scope:** All development and offensive (*Red Team*) testing is performed **exclusively against our own target application** inside an isolated Linux VM — never against third-party software or on the host OS.
+> Scope note: All development and offensive Red Team testing runs exclusively against our own target application inside isolated lab VMs (Lima and QEMU), never against third-party software or on the host OS.
 
----
+## 1. Integrated architecture
 
-## 1. Integrated Architecture
-
-The system protects a client-server application/game against static tampering (*patching*), dynamic analysis (*debugging*), code injection, and external memory reading/writing.
+The system protects a terminal TCP client-server game against static patching, dynamic debugging, shared-library hooking, code injection, external memory access, and simulated out-of-band threats.
 
 ```mermaid
 flowchart TD
     subgraph Build["Protection Pipeline (Mini-Denuvo)"]
-        SRC["Game Source Code (C/C++)"] --> LLVM["LLVM Obfuscation Pass (CFF + Strings)"]
-        LLVM --> VMCOMP["Bytecode VM Compiler"]
-        VMCOMP --> BIN["Protected Binary (ELF + VM + Anti-Tamper)"]
+        SRC["Target Source Code (C++20)"] --> LLVM["LLVM 18 Obfuscation Pass (CFF + Strings)"]
+        LLVM --> VMCOMP["Bytecode VM Compiler (18 Randomized Opcodes)"]
+        VMCOMP --> BIN["Protected Binary (ELF + VM + Runtime-Guard + .text Stamp)"]
     end
 
     subgraph LinuxVM["Isolated Linux VM (Ring 3 + Ring 0)"]
         BIN --> PROC["Protected Process (Ring 3)"]
-        PROC -- "Runtime .text Hash & Anti-Debug" --> PROC
-        KERNEL["Kernel Guard: eBPF LSM + LKM (Ring 0)"] -- "Blocks ptrace & /proc/pid/mem" --> EXT["External Processes / Cheats"]
-        KERNEL -- "VMA & Module Inspection" --> PROC
-        PROC <-- "Netlink / ioctl (Telemetry)" --> KERNEL
+        PROC -- "Runtime .text SHA-256, Breakpoints & GOT Checks" --> PROC
+        KERNEL["Kernel Guard: eBPF LSM + LKM (Ring 0)"] -- "Blocks ptrace, /proc/pid/mem & SIGSTOP" --> EXT["External Processes / Cheats"]
+        KERNEL -- "Maple Tree VMA & Allowlist Inspection" --> PROC
+        PROC <-- "Unix Socket / /dev/aegis (Telemetry)" --> KERNEL
+    end
+
+    subgraph OutOfBand["Advanced Lab (Phase 7 — QEMU)"]
+        DMA["Simulated DMA / Physical RAM Reader & Ring -1 Hypervisor"] -. "Bypass & Detection Tests (IOMMU, CPUID, RDTSC)" .-> LinuxVM
     end
 
     subgraph Server["Authoritative Server"]
-        SRV["Game Server + Attestation Verifier"]
+        SRV["Game Server + Attestation Verifier (Rust)"]
     end
 
     PROC <-- "Signed Challenge-Response Heartbeat" --> SRV
 ```
 
-### The 4 Pillars
-1. **Target Application (`target-app`):** A **terminal mini-game (C++20 TCP client)** connected to an **authoritative Rust server**, holding sensitive in-memory state (`player_hp`, `ammo`, `score`, coordinates, session verification) — keeping the ELF binary clean and free of graphics-library noise for Ghidra/GDB analysis and VMA inspection.
-2. **Binary Protector (`protector` — *Mini-Denuvo*):**
-   - **LLVM Pass** for *Control Flow Flattening* (CFF), opaque predicates, and string encryption.
-   - **Custom Bytecode Virtual Machine (VM)** to protect critical functions (e.g., integrity validation and heartbeat token generation).
-   - **Runtime Anti-Tamper:** periodic hashing of the `.text` section, *GOT/PLT* verification against `LD_PRELOAD`, software breakpoint detection (`0xCC` / `BRK`), and timing anomaly checks.
-3. **Kernel Guard (`kernel-guard` — *Mini-Vanguard*):**
-   - **eBPF LSM (`CONFIG_BPF_LSM`) with Rust (`aya`):** Kernel hooks blocking `ptrace`, `/proc/<pid>/mem` access, and unauthorized reads/writes, managed by a **Rust** telemetry daemon.
-   - **Linux Kernel Module (LKM in C):** Deep inspection of `task_struct` and `mm_struct` / `vm_area_struct` (VMAs) to detect anonymous executable pages (indicators of *shellcode* or *manual mapping*) and communicate securely with the Rust daemon via Netlink or `/dev/aegis`.
-4. **Attestation & Validation Suite (`attestation` + `redteam-suite`):**
-   - Cryptographic *challenge-response* protocol ensuring the client cannot simply unload the kernel guard.
-   - Controlled offensive tools (memory reader, ELF patcher, `LD_PRELOAD` hook, shellcode injector) + comparative reverse-engineering analysis in **Ghidra** and **GDB**.
+### The four pillars
 
----
+1. Target application (`target-app/`): A minimal TCP terminal arena game (C++20 client and authoritative Rust/Tokio server) holding sensitive runtime state (`player_hp`, `ammo`, `score`, `is_verified`) and a license gate. Staying in the terminal keeps the ELF binary free of graphics-library noise for Ghidra, GDB, and VMA inspection.
+2. Binary protector (`protector/`, Mini-Denuvo concepts):
+   - Static `runtime-guard` library and `aegis-stamp` post-link tool for runtime `.text` SHA-256 verification via `dl_iterate_phdr`, trap-opcode breakpoint scanning (`0xCC` / `BRK`), `TracerPid` and timing anti-debug checks, and `GOT`/`PLT` symbol verification against `LD_PRELOAD`.
+   - LLVM 18 obfuscation pass (`libAegisObfuscator.so`) applying compile-time string encryption, Control Flow Flattening (CFF), decoy states, and volatile-backed opaque predicates to functions marked with `annotate("aegis_protect")`.
+   - Custom 18-opcode register bytecode VM (`libaegis_vm.a`) with per-build randomized opcode encoding and rolling-key bytecode masking.
+3. Kernel guard (`kernel-guard/`, Mini-Vanguard concepts):
+   - eBPF LSM programs (`CONFIG_BPF_LSM`) written in Rust with `aya` attached to `lsm/ptrace_access_check`, `lsm/file_open`, and `lsm/task_kill`, managed by a privileged Rust daemon with real-time `BPF_MAP_TYPE_RINGBUF` alerts and a Unix control socket.
+   - Linux Kernel Module (LKM in C) walking `task_struct` and `mm_struct` Maple Tree VMAs to detect `RWX` mappings, anonymous executable pages, `memfd:` fileless libraries, and shared libraries loaded outside trusted paths.
+4. Attestation and expanded Red Team suite (`redteam-suite/`):
+   - Periodic challenge-response attestation binding kernel telemetry, `.text` SHA-256 digests, and VM-computed MACs to the authoritative Rust server.
+   - Controlled Red Team tools covering both blocked baseline attacks and advanced bypass attempts (followed by concrete mitigations), extending into simulated DMA/hardware and hypervisor labs under QEMU.
 
-## 2. Target Repository Layout
+## 2. Repository layout
 
 ```text
 aegis-guard/
 ├── README.md
-├── Makefile                     # Orchestrates VM commands, builds, tests, and cleanup
+├── Makefile                         # Host VM orchestration (Lima) & guest Linux build/test targets
 ├── lab/
-│   ├── lima.yaml                # Linux VM configuration (Ubuntu 24.04) for macOS
-│   ├── qemu/                    # Optional scripts to test the LKM on a dedicated QEMU kernel
-│   └── setup-vm.sh              # Installs clang/llvm, linux-headers, bpftool, gdb, pwndbg, rustup
+│   ├── lima.yaml                    # Ubuntu 24.04 Linux VM definition (Apple Virtualization.framework / vz)
+│   ├── qemu/                        # Dedicated QEMU kernel lab for Phase 4 LKM & Phase 7 DMA/hypervisor tests
+│   └── setup-vm.sh                  # Installs clang/llvm 18, rustup, bpf-linker, headers, bpftool, gdb + pwndbg
 ├── target-app/
-│   ├── client/                  # Terminal TCP client (C++20) with functions annotated for protection
-│   └── server/                  # Authoritative TCP server + attestation verifier (Rust)
+│   ├── client/                      # C++20 TCP client (aegis-client-baseline + protected aegis-client)
+│   └── server/                      # Authoritative Rust + Tokio TCP server & attestation verifier
 ├── protector/
-│   ├── llvm-pass/               # C++ LLVM Pass (Control Flow Flattening + String Encryption)
-│   ├── bytecode-vm/             # Bytecode compiler + embedded VM interpreter (C/C++)
-│   └── runtime-guard/           # Static anti-tamper library (.text hash, anti-debug, GOT check)
+│   ├── runtime-guard/               # Phase 1: static anti-tamper library + aegis-stamp post-link tool
+│   ├── llvm-pass/                   # Phase 2: LLVM 18 plugin (CFF + opaque predicates + string encryption)
+│   └── bytecode-vm/                 # Phase 2: 18-opcode randomized VM compiler + embedded C interpreter
 ├── kernel-guard/
-│   ├── ebpf-lsm/                # eBPF LSM programs in Rust (Aya) blocking ptrace, /proc/pid/mem, process_vm_rw
-│   ├── lkm/                     # Linux Kernel Module in C (VMA & task_struct inspection)
-│   └── daemon/                  # Userspace Rust agent loading eBPF/LKM and streaming telemetry
+│   ├── common/                      # Phase 3: shared no_std ABI types (RingBuf events & kernel stats)
+│   ├── ebpf-lsm/                    # Phase 3: Rust/Aya eBPF LSM hooks (ptrace, file_open, task_kill)
+│   ├── daemon/                      # Phase 3: privileged Rust daemon (BPF maps, RingBuf alerts, Unix socket)
+│   ├── lkm/                         # Phase 4: Linux Kernel Module in C (Maple Tree VMA & module inspection)
+│   └── scripts/                     # BTF struct offset generator (/sys/kernel/btf/vmlinux)
 ├── redteam-suite/
-│   ├── mem-reader/              # PoC: external memory read/write (process_vm_readv / /proc/mem)
-│   ├── elf-patcher/             # PoC: static byte patching in the .text section
-│   ├── ld-preload-hook/         # PoC: hooking via LD_PRELOAD / GOT hijacking
-│   └── shellcode-injector/      # PoC: anonymous executable memory allocation (mmap PROT_EXEC)
+│   ├── mem-reader/                  # Phase 0: external memory read/write (/proc/<pid>/mem & process_vm_rw)
+│   ├── elf-patcher/                 # Phase 0: static ELF .text function patching
+│   ├── ld-preload-hook/             # Phase 1: libc send() hooking (normal & stealth env-wipe)
+│   ├── shellcode-injector/          # Phase 4: RWX & W^X anonymous executable memory allocation PoC
+│   ├── advanced-bypasses/           # Phase 6: re-stamper, memfd_create loader, TOCTOU race, replay PoCs
+│   └── hw-hv-sim/                   # Phase 7: QEMU physical-RAM DMA reader & hypervisor timing lab
 └── docs/
-    ├── plan.md                  # This roadmap
-    ├── threat-model.md          # Threat model (protections and known bypasses/limitations)
-    └── re-comparison.md         # Ghidra/GDB analysis: baseline vs. protected binary
+    ├── plan.md                      # This roadmap
+    ├── re-comparison.md             # Baseline vs. protected reverse-engineering comparison
+    └── threat-model.md              # Full Red vs. Blue matrix, mitigations, and remaining threat boundaries
 ```
 
----
+## 3. Development stack (macOS host to Linux VM)
 
-## 3. Development Stack (macOS Host → Lima Linux VM)
-
-| Tool / Technology | Role |
+| Tool or technology | Role |
 | :--- | :--- |
-| **Lima (`limactl`)** | Ubuntu 24.04 Linux VM defined in `lab/lima.yaml` (with `CONFIG_BPF_LSM=y` and writable `virtiofs` workspace mount) |
-| **QEMU + Dedicated Linux Kernel** | Used in Phase 4 to iterate and debug the LKM with remote GDB in seconds without risking kernel panics in the main VM |
-| **Rust (`cargo` + `aya`)** | Authoritative TCP server, security/telemetry daemon, eBPF LSM programs (Aya), and cryptographic attestation protocol |
-| **C / C++20 + Clang/LLVM 18+** | Terminal TCP target client (clean ELF binary), LLVM obfuscation pass, bytecode VM, `runtime-guard`, and LKM |
-| **Ghidra + GDB (`pwndbg`) + `readelf`** | Reverse engineering and before/after validation of each protection layer |
+| Lima (`limactl`) | Ubuntu 24.04 Linux VM (`x86_64` or `aarch64`) in `lab/lima.yaml` with `CONFIG_BPF_LSM=y` and writable `virtiofs` mount |
+| QEMU and dedicated Linux kernel | Used in Phase 4 for fast LKM iteration with remote GDB and in Phase 7 for simulated DMA/physical-RAM and hypervisor experiments |
+| Rust (`cargo`, `aya`, `bpf-linker`) | Authoritative TCP server, privileged telemetry daemon, eBPF LSM hooks, and attestation protocol |
+| C / C++20 and Clang/LLVM 18 | Target client, LLVM 18 obfuscation pass plugin, custom bytecode VM, `runtime-guard`, and LKM |
+| Ghidra, GDB (`pwndbg`), `objdump`, `readelf` | Reverse engineering and before/after validation across each defense layer |
 
 > [!TIP]
-> **Architecture Note (x86_64 vs. ARM64):** The project supports both `x86_64` and `aarch64` Linux guests. LLVM IR, eBPF LSM, and LKM code are architecture-agnostic; architecture-specific assembly details (e.g., `0xCC` vs. `BRK #0`, `rdtsc` vs. `cntvct_el0`) are guarded with `#ifdef __x86_64__ / __aarch64__`.
+> Architecture note: The project supports both `x86_64` and `aarch64` Linux guests. LLVM IR, eBPF LSM, and LKM code are architecture-agnostic, while architecture-specific primitives (`0xCC` vs. `BRK #0`, `rdtsc` vs. `cntvct_el0`, `cpuid`) use `#ifdef __x86_64__ / __aarch64__` guards.
 
----
+## 4. Full 8-phase roadmap
 
-## 4. Full 6-Phase Roadmap
+### Phase 0 (Done): Linux lab (Lima) and unprotected target application
 
-### Phase 0 — Linux Lab (Lima) & Target Application (C++20 Client + Rust Server)
-**Goal:** Provision an isolated Ubuntu 24.04 VM with BPF LSM enabled and build an unprotected baseline client-server app to attack and defend.
-- **Deliverables:**
-  - `lab/lima.yaml` + `lab/setup-vm.sh`: Ubuntu 24.04 VM with `rustup`, `clang`/`llvm-dev`, `bpftool`, `linux-headers`, `gdb` + `pwndbg`, and `lsm=...,bpf` active at boot.
-  - `target-app/client` (C++20 TCP terminal game) with in-memory `PlayerState` (`player_hp`, `ammo`, `score`, `is_verified`) and `verify_license_key()`.
-  - `target-app/server` (Rust + Tokio): authoritative TCP server managing sessions and reporting desync alerts.
-  - Initial `redteam-suite` tools: `mem-reader` (`/proc/<pid>/mem`) and `elf-patcher` (static `.text` patching).
-- **Validation Criteria:** Externally modify `player_hp`/`score` in memory and patch a conditional check in the ELF binary to bypass verification.
+Goal: Provision an isolated Ubuntu 24.04 VM with BPF LSM active and build a clean baseline client-server app to attack and defend.
 
----
+Delivered and validated (`make test-phase0`):
+- `lab/lima.yaml` and `lab/setup-vm.sh`: Ubuntu 24.04 VM running kernel `6.8.0-155-generic` with `lockdown,capability,landlock,yama,apparmor,bpf` active, Clang/LLVM `18.1.3`, Rust `1.100.1` (+ nightly and `bpf-linker 0.13.0`), GDB `15.1` + `pwndbg`, `bpftool v7.4.0`, and kernel headers.
+- `target-app/client` (`aegis-client-baseline`) and `target-app/server`: TCP terminal game with in-memory `PlayerState` (`player_hp`, `ammo`, `score`, `is_verified`) and server-side desync logging.
+- `redteam-suite/mem-reader` and `redteam-suite/elf-patcher`: proved external `/proc/<pid>/mem` writes (`HP: 100 -> 9999`, `SCORE: 0 -> 133700`) and 6-byte static `.text` patching (`mov eax, 1; ret`) trivially compromise the baseline binary.
 
-### Phase 1 — Userspace Anti-Tamper (*Mini-Denuvo* Foundation)
-**Goal:** Detect static and dynamic tampering directly from inside the protected binary.
-- **Deliverables:**
-  - `runtime-guard`:
-    - Runtime `.text` integrity verification (discovers ELF bounds via `dl_iterate_phdr` and computes SHA-256 at runtime).
-    - Software breakpoint detection (scanning for trap opcodes) and `TracerPid` / `ptrace` anti-debug checks.
-    - Symbol integrity checks against `LD_PRELOAD` (verifying resolved addresses belong to expected `libc` mappings).
-    - Timing anomaly checks to detect single-stepping in a debugger.
-- **Validation Criteria:** `elf-patcher`, `ld-preload-hook`, and GDB software breakpoints trigger immediate tamper detection.
+### Phase 1 (Done): Userspace anti-tamper (Mini-Denuvo foundation)
 
----
+Goal: Detect static patching, shared-library hooking, and debugger breakpoints directly inside the protected binary.
 
-### Phase 2 — Compiler Obfuscation (LLVM Pass) & Code Virtualization (Bytecode VM)
-**Goal:** Significantly raise the bar against static reverse engineering in Ghidra.
-- **Deliverables:**
-  - **LLVM Pass (`protector/llvm-pass`):**
-    - Selectively transforms functions annotated with `__attribute__((annotate("aegis_protect")))`.
-    - **String Encryption:** Encrypts string literals at compile time with per-build keys and injects runtime decryption routines.
-    - **Control Flow Flattening (CFF):** Converts structured `if/else/loop` blocks into a dispatcher state machine guarded by **opaque predicates**.
-  - **Bytecode VM (`protector/bytecode-vm`):**
-    - Custom ~15–20 opcode ISA (`VM_LOAD`, `VM_ADD`, `VM_XOR`, `VM_CMP`, `VM_JNZ`, `VM_HASH`, `VM_RET`) with randomized opcode encoding per build.
-    - Embedded C interpreter executing critical validation and attestation token generation logic.
-- **Validation Criteria:** Compare baseline vs. protected binaries in Ghidra and document cyclomatic complexity growth and decompilation degradation in `docs/re-comparison.md`.
+Delivered and validated (`make test-phase1`):
+- `protector/runtime-guard` (`libruntime_guard.a`) and `aegis-stamp`:
+  - Post-link `.text` SHA-256 sealing stored in `.rodata` and verified at runtime via `dl_iterate_phdr` (ASLR/PIE-safe).
+  - Software breakpoint detection combining critical function prologue inspection and `.text` trap-opcode delta against the sealed baseline (`12` legitimate `0xCC` bytes -> `13` under GDB).
+  - Direct-syscall `/proc/self/status` `TracerPid` checks and `rdtsc` + `CLOCK_MONOTONIC` timing anomaly detection.
+  - `LD_PRELOAD`, untrusted shared-object (`dl_iterate_phdr`), and `dlsym`/`dladdr` symbol-origin verification for `send`, `recv`, `strcmp`, `strncmp`, and `memcmp`.
+- `redteam-suite/ld-preload-hook`: intercepts libc `send()` in both normal and stealth env-wipe (`AEGIS_HOOK_UNSET_ENV=1`) modes; blocked with exit `42` (`LD_PRELOAD|SYMBOL_HOOK`).
 
----
+### Phase 2 (Done): Compiler obfuscation (LLVM 18 pass) and Bytecode VM
 
-### Phase 3 — Ring-0 Process Protection with eBPF LSM in Rust/Aya (*Mini-Vanguard* Foundation)
-**Goal:** Prevent external processes at the kernel level from reading, writing, or attaching to the protected process.
-- **Deliverables:**
-  - Protected PID registration in a **BPF Map** managed by the privileged **Rust** `daemon`.
-  - **eBPF LSM** programs written in **Rust (`aya`)** attached to:
-    - `lsm/ptrace_access_check`: returns `-EPERM` when unauthorized processes attempt `ptrace` or `process_vm_readv`/`process_vm_writev`.
-    - `lsm/file_open`: blocks opening `/proc/<protected_pid>/mem` and `/proc/<protected_pid>/maps` from external processes.
-    - `lsm/task_kill` (optional): audits suspicious signals targeting the protected process.
-  - Ring buffer (`BPF_MAP_TYPE_RINGBUF`) streaming real-time blocked access alerts (attacker PID, UID, binary, timestamp) to the Rust daemon.
-- **Validation Criteria:** Running `mem-reader` or `gdb` against the protected process fails with `EPERM` and emits a structured alert in the daemon.
+Goal: Raise the static reverse-engineering bar in Ghidra through compiler-level transformations and code virtualization.
 
----
+Delivered and validated (`make test-phase2` and `docs/re-comparison.md`):
+- `protector/llvm-pass/libAegisObfuscator.so`: LLVM 18 New Pass Manager plugin targeting `annotate("aegis_protect")` functions:
+  - Compile-time string encryption with per-build rolling keys and stack-buffer runtime decryption (`0/3` plaintext string hits in `strings aegis-client`).
+  - Control Flow Flattening with randomized 32-bit state IDs, decoy states, and volatile-backed opaque predicates `((x * (x + 1)) & 1) == 0` (`can_shoot`: `11 -> 75` instructions, `3 -> 20` branches/cmovs).
+- `protector/bytecode-vm`: 18-opcode register VM (`aegis_vm_exec`, `632` instructions) compiled with `vm_compiler.py` using per-build randomized opcodes (`18/18` opcodes change per seed) and masked bytecode for license verification (`203` bytes) and Phase 5 attestation MAC computation (`103` bytes).
 
-### Phase 4 — Linux Kernel Module (LKM) for Memory & Injection Inspection
-**Goal:** Go deeper into Linux kernel internals (beyond eBPF limits) to detect injected code and suspicious memory regions.
-- **Deliverables:**
-  - **LKM in C (`kernel-guard/lkm`)**, validated first in QEMU and then in the Lima VM:
-    - Walks `vm_area_struct` entries (via *Maple Tree* / `vma_iterator` on Linux 6.1+) under `mmap_read_lock`.
-    - Detects critical anomalies:
-      1. `RWX` memory regions (simultaneously writable and executable).
-      2. Executable regions (`VM_EXEC`) **without a backing file** (`vma->vm_file == NULL`) — classic shellcode / manual mapping indicator.
-      3. Shared libraries loaded from paths outside an allowlist (e.g., `/tmp/`).
-    - Exposes `/dev/aegis` (or *Generic Netlink*) so the daemon can query structured integrity reports.
-- **Validation Criteria:** `shellcode-injector` allocates anonymous executable memory in a test process and the LKM detects and reports the exact anomalous VMA address.
+### Phase 3 (Done): Ring-0 process protection with eBPF LSM in Rust/Aya (Mini-Vanguard foundation)
 
----
+Goal: Block external processes in Ring 0 from attaching to or reading/writing the protected process.
 
-### Phase 5 — Cryptographic Attestation & Closing the Loop (Kernel ↔ VM ↔ Server)
-**Goal:** Bind all layers together so unloading the kernel guard or spoofing the client is caught server-side.
-- **Deliverables:**
-  - Periodic *challenge-response* protocol (e.g., every 10 seconds):
-    1. Server sends a random `nonce`.
-    2. Client queries kernel integrity status from the `daemon`/kernel (VMA flags, LSM block counts, module health).
-    3. The **Bytecode VM** (Phase 2) combines `nonce + hash(.text) + kernel report + session key` to compute an HMAC/signature.
-    4. Server verifies the attestation response and revokes the session if invalid, delayed, or tampered.
-- **Validation Criteria:** Unloading the LKM (`rmmod`) or patching the client check causes the server to reject the session on the next cycle.
+Delivered and validated (`make test-phase3`):
+- `kernel-guard/scripts/gen_btf_offsets.sh`: extracts exact struct offsets (`task_struct`, `file`, `dentry`, `super_block`) from `/sys/kernel/btf/vmlinux`.
+- `kernel-guard/common` and `kernel-guard/ebpf-lsm`: 3 Rust/Aya eBPF LSM hooks (`lsm/ptrace_access_check`, `lsm/file_open`, `lsm/task_kill`) blocking `mem-reader`, `/proc/<pid>/mem`, `/proc/<pid>/maps`, `process_vm_readv()`, `gdb -p`, and external `SIGSTOP` with `-EPERM` while streaming events over `BPF_MAP_TYPE_RINGBUF`.
+- `kernel-guard/daemon`: privileged Rust/Tokio daemon loading BTF hooks, managing `PROTECTED_PIDS`/`ALLOWED_PIDS`, printing real-time RingBuf alerts, and exposing a Unix control/telemetry socket (`PROTECT`, `UNPROTECT`, `STATS`, `PING`).
 
----
+### Phase 4 (Next): Linux Kernel Module (LKM) for VMA and injection inspection
 
-### Phase 6 — Red vs. Blue Evaluation, Threat Model & Final Report
-**Goal:** Turn the codebase into a complete, reproducible security engineering showcase.
-- **Deliverables:**
-  - **Automated Test Matrix:** Runs all 4 `redteam-suite` attacks against (a) unprotected baseline vs. (b) full AegisGuard stack.
-  - **Reverse-Engineering Comparison (`docs/re-comparison.md`):** Ghidra CFG/decompilation comparisons and performance overhead measurements.
-  - **Honest Threat Model (`docs/threat-model.md`):** Documents remaining bypass vectors (DMA/hardware cheats, hypervisors, pre-boot root compromise, symbolic execution / angr against the VM) to demonstrate realistic security engineering depth.
+Goal: Inspect kernel memory structures beyond eBPF limits to detect code injection and suspicious memory mappings.
+
+Deliverables:
+- `kernel-guard/lkm` (LKM in C, tested in QEMU and the Lima VM):
+  - Walks `vm_area_struct` entries via Linux 6.1+ Maple Tree (`vma_iterator`) under `mmap_read_lock`.
+  - Detects:
+    1. `RWX` memory regions (`VM_WRITE | VM_EXEC`).
+    2. Anonymous executable regions (`VM_EXEC` with `vma->vm_file == NULL`) covering both `RWX` and W^X (`mmap(RW)` -> `mprotect(RX)`) shellcode staging.
+    3. Shared libraries loaded from paths outside an explicit allowlist (for example `/tmp/`, relative paths, `(deleted)`, or `memfd:`).
+  - Exposes `/dev/aegis` (`ioctl` or structured read interface) so `aegis-daemon` can request live VMA integrity reports.
+- `redteam-suite/shellcode-injector`: allocates anonymous executable memory (`RWX` and `W^X` modes) inside a test target to verify exact anomalous VMA reporting.
+
+### Phase 5: Cryptographic remote attestation (Kernel <-> Bytecode VM <-> Server)
+
+Goal: Close the trust loop so unloading the kernel guard, killing the daemon, or patching userspace checks is caught server-side.
+
+Deliverables:
+- Periodic challenge-response protocol between `target-app/server` (Rust) and `target-app/client`:
+  1. Server issues a fresh random 64-bit `nonce` per attestation cycle.
+  2. Client queries Ring-0 telemetry from `aegis-daemon` (eBPF LSM health, block counters, and LKM VMA cleanliness flags).
+  3. The Phase 2 Bytecode VM combines `nonce + hash(.text) + kernel report + session key` to compute an attestation MAC.
+  4. Server verifies the MAC, checks `hash(.text)` against allowed official build digests, and revokes sessions on mismatch, timeout, or missing kernel telemetry.
+- Validation: Unloading the LKM (`rmmod`), stopping `aegis-daemon`, or re-stamping a modified client binary causes the server to reject the session.
+
+### Phase 6: Expanded Red Team suite and Purple Team hardening loop
+
+Goal: Go beyond happy-path tests by running both blocked baseline attacks and realistic advanced bypasses, then implementing concrete mitigations for every bypass that succeeds inside the software threat boundary.
+
+Deliverables:
+- Expanded `redteam-suite/advanced-bypasses/` with automated pass/fail reporting separating blocked attacks vs. initially successful bypasses and post-mitigation re-tests:
+  1. Re-stamping and `runtime-guard` patch bypass: patches `verify_license_key` and re-seals `.rodata` (or patches `aegis_guard_check_all` to return `0`). Succeeds against Phase 1 alone; mitigated by Phase 5 server-side `.text` hash allowlisting inside VM attestation.
+  2. Fileless shared-library injection (`memfd_create` + `dlopen` via `/proc/self/fd/N`): produces an executable VMA with `vma->vm_file != NULL`. Bypasses naive `vm_file == NULL` checks; mitigated by hardening the LKM to resolve `d_path()` and reject `memfd:`, `(deleted)`, and non-allowlisted paths.
+  3. W^X staged shellcode (`mmap(RW)` -> write payload -> `mprotect(RX)`): avoids simultaneous `RWX` permissions; mitigated by flagging any anonymous `VM_EXEC` VMA regardless of `VM_WRITE`.
+  4. Startup TOCTOU race condition: launching `aegis-client` directly under `gdb` before `aegis-daemon` inserts its PID into `PROTECTED_PIDS`. Mitigated by daemon-managed launch (`aegis-daemon --launch`) and/or `lsm/bprm_check_security` auto-registration combined with early `TracerPid` checks.
+  5. Network replay and direct TCP spoofing: replaying an older attestation token or sending raw `CLAIM_BONUS` packets without a valid client. Mitigated by single-use random nonces and strict server-side attestation gating.
+- Full Red vs. Blue automated matrix (`make test-all`) comparing baseline, intermediate, and fully hardened builds.
+
+### Phase 7: Simulated DMA/hardware and hypervisor (Ring -1) lab
+
+Goal: Explore the real-world boundary where Ring-0 anti-cheats stop being sufficient by simulating hardware/DMA memory access and Ring -1 hypervisor introspection in a controlled QEMU lab, then building realistic detection signals and server-side compensations.
+
+Deliverables:
+- Simulated DMA / out-of-band physical RAM attack (`redteam-suite/hw-hv-sim/dma-sim`):
+  - Inside a QEMU Linux guest running the full AegisGuard stack (Phases 1 to 5 active), uses QEMU's out-of-band physical memory access (monitor `pmemsave`/`xp` or QEMU GDB stub outside the guest kernel) to locate and read/modify `g_player_state` (`AEGIS_ST`) directly in guest RAM without triggering any Ring-0 eBPF LSM or LKM hook.
+  - Demonstrates concretely why software-only Ring-0 hooks cannot block unmediated DMA reads.
+  - Mitigations and detection signals implemented:
+    1. Platform IOMMU and PCIe device audit in `kernel-guard` (verifying `/sys/kernel/iommu_groups`, `intel_iommu` / `amd_iommu` boot parameters, and scanning `/sys/bus/pci/devices` against an allowlist of expected vendor/device IDs to flag unexpected PCIe DMA endpoints).
+    2. Strict server-side authority and invariant checks in `target-app/server` (rejecting client-reported state mismatches, impossible action rates, and unattested claims even when client RAM is altered out of band).
+- Simulated hypervisor / Ring -1 detection lab (`redteam-suite/hw-hv-sim/hv-detect`):
+  - Compares native vs. virtualized/intercepting hypervisor execution in QEMU/KVM.
+  - Detection signals implemented in `runtime-guard` / `kernel-guard`:
+    1. `CPUID` leaf `0x1` bit 31 (hypervisor present bit) and leaf `0x40000000` hypervisor vendor string (`KVMKVMKVM`, `TCGTCGTCGTCG`, `VMwareVMware`, `VBoxVBoxVBox`), plus DMI/SMBIOS and ACPI artifact checks.
+    2. `RDTSC` + `CPUID` VM-exit timing side-channel: measures cycle latency of a serializing VM-exiting `CPUID` instruction against a non-exiting arithmetic baseline (on bare metal ~100 to 250 cycles vs. ~1,000 to 5,000+ cycles under an intercepting hypervisor), documenting calibration noise and false-positive tradeoffs.
+- Final honest threat model (`docs/threat-model.md`): consolidates every tested attack (blocked, mitigated after bypass, and residual out-of-scope threats such as pre-boot rootkits, malicious signed drivers, true bare-metal FPGA DMA with spoofed PCI IDs, and symbolic execution with `angr` against the VM).
