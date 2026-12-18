@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# AegisGuard Interactive Red vs. Blue Showcase (Phases 0-4, expanding in Phases 5-7)
+# AegisGuard Interactive Red vs. Blue Showcase (Phases 0-5, expanding in Phases 6-7)
 # Runs every attack first against the UNPROTECTED baseline binary (showing it succeed),
 # then against the PROTECTED AegisGuard stack (showing how and why it fails).
 #
@@ -21,6 +21,7 @@ BASELINE_BIN="./target-app/client/aegis-client-baseline"
 PROTECTED_BIN="./target-app/client/aegis-client"
 MEM_READER="./redteam-suite/mem-reader/mem-reader"
 ELF_PATCHER="./redteam-suite/elf-patcher/elf-patcher"
+STAMP_BIN="./protector/runtime-guard/aegis-stamp"
 HOOK_SO="./redteam-suite/ld-preload-hook/libhook.so"
 HARNESS_BIN="./redteam-suite/shellcode-injector/shellcode-injector"
 DUMMY_SO="./redteam-suite/shellcode-injector/libdummy_untrusted.so"
@@ -44,6 +45,7 @@ fi
 TMP_DIR="$(mktemp -d /tmp/aegis-demo.XXXXXX)"
 chmod 755 "${TMP_DIR}"
 SERVER_PID=""
+STRICT_SERVER_PID=""
 DAEMON_PID=""
 ACTIVE_CLIENT_PID=""
 HARNESS_PID=""
@@ -51,7 +53,7 @@ LOADED_LKM=0
 TMP_UNTRUSTED_LIB="/tmp/libaegis_demo_untrusted_$$.so"
 
 cleanup() {
-  for p in "${HARNESS_PID}" "${ACTIVE_CLIENT_PID}"; do
+  for p in "${HARNESS_PID}" "${ACTIVE_CLIENT_PID}" "${STRICT_SERVER_PID}"; do
     if [ -n "${p}" ] && kill -0 "${p}" 2>/dev/null; then
       kill "${p}" 2>/dev/null || true
       wait "${p}" 2>/dev/null || true
@@ -115,7 +117,7 @@ printf "Kernel: %s | Active LSMs: %s\n" "$(uname -r)" "$(cat /sys/kernel/securit
 # ============================================================================
 # SCENARIO 1: Static ELF .text Patching
 # ============================================================================
-banner "SCENARIO 1/6 — Static ELF .text Patching (verify_license_key bypass)"
+banner "SCENARIO 1/7 — Static ELF .text Patching (verify_license_key bypass)"
 
 phase_before
 "${ELF_PATCHER}" "${BASELINE_BIN}" "${TMP_DIR}/baseline.patched" verify_license_key | sed 's/^/  /'
@@ -138,7 +140,7 @@ maybe_pause
 # ============================================================================
 # SCENARIO 2: LD_PRELOAD / GOT-PLT Hooking (Normal + Stealth Env-Wipe)
 # ============================================================================
-banner "SCENARIO 2/6 — LD_PRELOAD & libc GOT/PLT Hooking (Stealth Mode)"
+banner "SCENARIO 2/7 — LD_PRELOAD & libc GOT/PLT Hooking (Stealth Mode)"
 
 phase_before
 printf "  Running baseline with LD_PRELOAD=libhook.so (intercepts libc send()):\n"
@@ -160,7 +162,7 @@ maybe_pause
 # ============================================================================
 # SCENARIO 3: Static Reverse Engineering (Strings & CFG Obfuscation + Bytecode VM)
 # ============================================================================
-banner "SCENARIO 3/6 — Static Reverse Engineering (Strings, CFG & Virtualization)"
+banner "SCENARIO 3/7 — Static Reverse Engineering (Strings, CFG & Virtualization)"
 
 phase_before
 printf "  Searching baseline .rodata for secret strings:\n"
@@ -188,7 +190,7 @@ maybe_pause
 # ============================================================================
 # SCENARIO 4: External Memory Read/Write (/proc/<pid>/mem + process_vm_readv)
 # ============================================================================
-banner "SCENARIO 4/6 — External Memory Tampering (/proc/pid/mem & process_vm_readv)"
+banner "SCENARIO 4/7 — External Memory Tampering (/proc/pid/mem & process_vm_readv)"
 
 phase_before
 FIFO1="${TMP_DIR}/c1.in"
@@ -235,7 +237,7 @@ maybe_pause
 # ============================================================================
 # SCENARIO 5: Live GDB Attach + Software Breakpoint (0xCC) + SIGSTOP Freeze
 # ============================================================================
-banner "SCENARIO 5/6 — GDB Debugging, 0xCC Breakpoints & External SIGSTOP"
+banner "SCENARIO 5/7 — GDB Debugging, 0xCC Breakpoints & External SIGSTOP"
 
 phase_before
 printf "  Launching unprotected baseline under GDB with 'break verify_license_key':\n"
@@ -277,7 +279,7 @@ maybe_pause
 # ============================================================================
 # SCENARIO 6: Anonymous Executable Memory (RWX & W^X) + Untrusted /tmp Library
 # ============================================================================
-banner "SCENARIO 6/6 — Anonymous Executable Memory (RWX / W^X) & Untrusted Library"
+banner "SCENARIO 6/7 — Anonymous Executable Memory (RWX / W^X) & Untrusted Library"
 
 phase_before
 printf "  Without Phase 4 LKM VMA inspection, anonymous executable code runs silently:\n"
@@ -331,8 +333,68 @@ wait "${HARNESS_PID}" || true
 HARNESS_PID=""
 
 explain "eBPF LSM blocks external access, but cannot walk the kernel's mm_struct Maple Tree directly. Our Phase 4 LKM (aegis_lkm.ko -> /dev/aegis) iterates every vm_area_struct under mmap_read_lock(), flagging RWX pages, any anonymous VM_EXEC page (catching W^X staging too), and executable libraries whose d_path() falls outside trusted system directories (/lib, /usr/lib)."
+maybe_pause
+
+# ============================================================================
+# SCENARIO 7: Re-Stamping & Killed Kernel Guard vs. Phase 5 Remote Attestation
+# ============================================================================
+banner "SCENARIO 7/7 — Re-Stamped Client & Unloaded LKM vs. Remote Attestation"
+
+phase_before
+RESTAMPED_BIN="${TMP_DIR}/aegis-client-restamped"
+"${ELF_PATCHER}" "${PROTECTED_BIN}" "${RESTAMPED_BIN}" verify_license_key >/dev/null
+"${STAMP_BIN}" "${RESTAMPED_BIN}" >/dev/null
+printf "  Without Phase 5 server attestation, patching + re-stamping defeats local Phase 1 alone:\n"
+"${RESTAMPED_BIN}" --check-license WRONG-KEY | sed 's/^/    /'
+
+phase_after
+STRICT_PORT=17796
+OFFICIAL_HASH="$("${PROTECTED_BIN}" --print-text-hash)"
+AEGIS_BIND="127.0.0.1:${STRICT_PORT}" \
+AEGIS_REQUIRE_ATTESTATION=1 \
+AEGIS_ALLOWED_TEXT_HASHES="${OFFICIAL_HASH}" \
+  "${SERVER_BIN}" > "${TMP_DIR}/strict_server.log" 2>&1 &
+STRICT_SERVER_PID=$!
+for _ in $(seq 1 30); do grep -q "listening on" "${TMP_DIR}/strict_server.log" 2>/dev/null && break; sleep 0.1; done
+
+printf "  7a) Re-stamped tampered client attempts Phase 5 ATTEST:\n"
+FIFO_R="${TMP_DIR}/cr.in"
+mkfifo "${FIFO_R}"
+"${RESTAMPED_BIN}" --host 127.0.0.1 --port "${STRICT_PORT}" --player cheater --daemon-sock "${SOCK}" < "${FIFO_R}" > "${TMP_DIR}/cr.log" 2>&1 &
+ACTIVE_CLIENT_PID=$!
+exec 5>"${FIFO_R}"
+for _ in $(seq 1 30); do grep -q "\[LOCAL\]" "${TMP_DIR}/cr.log" 2>/dev/null && break; sleep 0.1; done
+query_daemon "PROTECT ${ACTIVE_CLIENT_PID}" >/dev/null
+printf "attest\nreload\nquit\n" >&5
+exec 5>&-
+wait "${ACTIVE_CLIENT_PID}" || true
+ACTIVE_CLIENT_PID=""
+grep -E "ERR ATTEST_|ERR ATTESTATION_" "${TMP_DIR}/cr.log" | sed 's/^/    /'
+
+printf "  7b) Clean official client WITH eBPF LSM + LKM + Bytecode VM passes ATTEST:\n"
+FIFO_OK="${TMP_DIR}/cok.in"
+mkfifo "${FIFO_OK}"
+"${PROTECTED_BIN}" --host 127.0.0.1 --port "${STRICT_PORT}" --player legit_hero --daemon-sock "${SOCK}" < "${FIFO_OK}" > "${TMP_DIR}/cok.log" 2>&1 &
+ACTIVE_CLIENT_PID=$!
+exec 6>"${FIFO_OK}"
+for _ in $(seq 1 30); do grep -q "\[LOCAL\]" "${TMP_DIR}/cok.log" 2>/dev/null && break; sleep 0.1; done
+query_daemon "PROTECT ${ACTIVE_CLIENT_PID}" >/dev/null
+printf "attest\nshoot\n" >&6
+sleep 0.3
+grep -E "OK ATTESTED|OK HIT" "${TMP_DIR}/cok.log" | sed 's/^/    /'
+
+printf "  7c) Attacker unloads LKM (rmmod aegis_lkm) mid-session -> re-attestation revoked:\n"
+sudo rmmod aegis_lkm
+LOADED_LKM=0
+printf "attest\nreload\nquit\n" >&6
+exec 6>&-
+wait "${ACTIVE_CLIENT_PID}" || true
+ACTIVE_CLIENT_PID=""
+grep -E "ERR ATTEST_LKM_MISSING|ERR ATTESTATION_REQUIRED" "${TMP_DIR}/cok.log" | sed 's/^/    /'
+
+explain "Local integrity checks can always be re-stamped by a determined attacker with disk access, and root can unload a kernel module. Phase 5 closes the trust loop: the Rust server issues a single-use random nonce, verifies a daemon-signed kernel health MAC (eBPF + PID protected + LKM active + VMA clean), verifies the Bytecode VM MAC, and enforces a server-side .text SHA-256 build allowlist before permitting gameplay."
 
 printf "\n%s========================================================================%s\n" "${GREEN}${BOLD}" "${RESET}"
-printf "%s Demo complete (Phases 0-4). Upcoming Phases 5-7 will add remote%s\n" "${GREEN}${BOLD}" "${RESET}"
-printf "%s attestation, advanced Red Team bypasses, and QEMU DMA/hypervisor labs.%s\n" "${GREEN}${BOLD}" "${RESET}"
+printf "%s Demo complete (Phases 0-5). Upcoming Phases 6-7 will add advanced%s\n" "${GREEN}${BOLD}" "${RESET}"
+printf "%s Purple Team bypasses and QEMU DMA/hypervisor simulation labs.%s\n" "${GREEN}${BOLD}" "${RESET}"
 printf "%s========================================================================%s\n" "${GREEN}${BOLD}" "${RESET}"

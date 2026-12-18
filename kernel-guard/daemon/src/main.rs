@@ -23,6 +23,45 @@ use tokio::sync::Mutex;
 struct SharedMaps {
     protected_pids: BpfHashMap<MapData, u32, u8>,
     stats: Array<MapData, AegisKernelStats>,
+    daemon_key: u64,
+}
+
+const DEFAULT_DAEMON_ATTEST_KEY: u64 = 0xD4E8_A19C_73F2_506B;
+const KERNEL_FLAG_EBPF_ACTIVE: u64 = 1 << 0;
+const KERNEL_FLAG_PID_PROTECTED: u64 = 1 << 1;
+const KERNEL_FLAG_LKM_ACTIVE: u64 = 1 << 2;
+const KERNEL_FLAG_VMA_CLEAN: u64 = 1 << 3;
+
+fn hash_mix64(acc: u64, data: u64) -> u64 {
+    let mut mixed = (acc ^ data).wrapping_mul(0x0000_0100_0000_01b3);
+    mixed ^= mixed >> 29;
+    mixed.rotate_left(13)
+}
+
+fn compute_kernel_attest_mac(secret: u64, nonce: u64, pid: u32, kernel_flags: u64) -> u64 {
+    let mut acc = secret;
+    let mut n = nonce;
+    let mut f = kernel_flags;
+    let pid_word = (pid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    for _ in 0..4 {
+        acc = hash_mix64(acc, n);
+        acc = acc.rotate_left(19);
+        acc = hash_mix64(acc, pid_word);
+        acc ^= f;
+        acc = hash_mix64(acc, f);
+        acc = acc.wrapping_add(0xC2B2_AE3D_27D4_EB4F);
+        n = n.rotate_left(11);
+        f ^= acc;
+    }
+    acc
+}
+
+fn parse_u64_hex_or_dec(s: &str) -> Option<u64> {
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok()
+    } else {
+        s.parse::<u64>().ok()
+    }
 }
 
 fn hook_name(id: u32) -> &'static str {
@@ -116,6 +155,75 @@ async fn handle_control_client(stream: UnixStream, maps: Arc<Mutex<SharedMaps>>)
                 Ok(ver) => format!("OK LKM_ACTIVE version=0x{ver:08x}"),
                 Err(e) => format!("OK LKM_UNLOADED reason={e}"),
             },
+            "ATTEST_REPORT" => {
+                let pid_opt = parts.get(1).and_then(|s| s.parse::<u32>().ok());
+                let nonce_opt = parts.get(2).and_then(|s| parse_u64_hex_or_dec(s));
+                match (pid_opt, nonce_opt) {
+                    (Some(pid), Some(nonce)) if pid > 0 => {
+                        let (is_protected, total_blocked, daemon_key) = {
+                            let guard = maps.lock().await;
+                            let prot = guard.protected_pids.get(&pid, 0).is_ok();
+                            let blocked = guard
+                                .stats
+                                .get(&0, 0)
+                                .map(|st| {
+                                    st.blocked_ptrace
+                                        + st.blocked_proc_mem
+                                        + st.blocked_proc_maps
+                                        + st.blocked_signals
+                                })
+                                .unwrap_or(0);
+                            (prot, blocked, guard.daemon_key)
+                        };
+
+                        let mut kflags: u64 = KERNEL_FLAG_EBPF_ACTIVE;
+                        if is_protected {
+                            kflags |= KERNEL_FLAG_PID_PROTECTED;
+                        }
+
+                        let mut lkm_ok = false;
+                        let mut vma_clean = false;
+                        if lkm::query_lkm_version().is_ok() {
+                            lkm_ok = true;
+                            kflags |= KERNEL_FLAG_LKM_ACTIVE;
+                            match lkm::scan_pid_vmas(pid) {
+                                Ok(rep) if rep.status == 0 => {
+                                    vma_clean = true;
+                                    kflags |= KERNEL_FLAG_VMA_CLEAN;
+                                }
+                                Ok(rep) => {
+                                    println!(
+                                        "[aegis-daemon][ATTEST-VMA-FAIL] pid={} rwx={} anon_exec={} untrusted={} memfd={} deleted={}",
+                                        pid,
+                                        rep.rwx_count,
+                                        rep.anon_exec_count,
+                                        rep.untrusted_count,
+                                        rep.memfd_count,
+                                        rep.deleted_count
+                                    );
+                                }
+                                Err(e) => {
+                                    println!("[aegis-daemon][ATTEST-VMA-ERR] pid={} err={e}", pid);
+                                }
+                            }
+                        }
+
+                        let blocked_packed = (total_blocked.min(0xFFFF) as u64) << 16;
+                        kflags |= blocked_packed;
+                        let kmac = compute_kernel_attest_mac(daemon_key, nonce, pid, kflags);
+                        format!(
+                            "ATTEST_REPORT pid={} flags=0x{:016x} kmac=0x{:016x} ebpf=1 protected={} lkm={} vma_clean={}",
+                            pid,
+                            kflags,
+                            kmac,
+                            if is_protected { 1 } else { 0 },
+                            if lkm_ok { 1 } else { 0 },
+                            if vma_clean { 1 } else { 0 }
+                        )
+                    }
+                    _ => "ERR INVALID_ATTEST_REPORT_ARGS".to_string(),
+                }
+            }
             "VMA_SCAN" => match parts.get(1).and_then(|s| s.parse::<u32>().ok()) {
                 Some(pid) if pid > 0 => match lkm::scan_pid_vmas(pid) {
                     Ok(rep) => {
@@ -272,9 +380,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[allow(deprecated)]
     let mut async_ring = AsyncFd::new(ring_buf)?;
 
+    let daemon_key = env::var("AEGIS_DAEMON_KEY")
+        .ok()
+        .and_then(|s| parse_u64_hex_or_dec(s.trim()))
+        .unwrap_or(DEFAULT_DAEMON_ATTEST_KEY);
+
     let shared_maps = Arc::new(Mutex::new(SharedMaps {
         protected_pids,
         stats,
+        daemon_key,
     }));
 
     // Bind Unix control socket for dynamic PID registration and telemetry queries

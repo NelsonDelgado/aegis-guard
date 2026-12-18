@@ -55,7 +55,7 @@ LKM_KO          := $(LKM_DIR)/aegis_lkm.ko
         build-client-baseline build-client build-server build-redteam \
         build-ebpf build-daemon build-lkm build-kernel-guard \
         run-server run-client run-daemon demo report-pdf \
-        test-phase0 test-phase1 test-phase2 test-phase3 test-phase4 clean
+        test-phase0 test-phase1 test-phase2 test-phase3 test-phase4 test-phase5 clean
 
 help:
 	@echo "AegisGuard — Makefile targets:"
@@ -78,6 +78,7 @@ help:
 	@echo "    make test-phase2   Run Phase 2 validation (LLVM CFF, String Encryption, Bytecode VM randomization)"
 	@echo "    make test-phase3   Run Phase 3 validation (Ring-0 eBPF LSM blocking mem-reader, gdb, process_vm_readv)"
 	@echo "    make test-phase4   Run Phase 4 validation (LKM Maple Tree VMA scanner: RWX, W^X, untrusted /tmp lib)"
+	@echo "    make test-phase5   Run Phase 5 validation (Cryptographic remote attestation: Kernel + VM + Server)"
 	@echo "    make demo          Run side-by-side Red vs. Blue showcase (before vs. after defenses with explanations)"
 	@echo "    make report-pdf    Export docs/relatorio_aegisguard.md to academic A4 PDF (docs/relatorio_aegisguard.pdf)"
 	@echo "    make clean         Remove compiled binaries and build artifacts"
@@ -248,6 +249,9 @@ test-phase3: build
 
 test-phase4: build
 	bash redteam-suite/test_phase4.sh
+
+test-phase5: build
+	bash redteam-suite/test_phase5.sh
 
 demo: build
 	bash redteam-suite/demo_attacks.sh

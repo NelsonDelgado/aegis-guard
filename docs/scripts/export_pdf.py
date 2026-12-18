@@ -103,7 +103,7 @@ ARCHITECTURE_SVG = """
   <text x="26" y="366" class="grp-title">4. Servidor Autoritativo e Verificador de Atestação (Rust + Tokio)</text>
 
   <rect x="170" y="376" width="420" height="38" rx="6" fill="#1b365d"/>
-  <text x="380" y="393" text-anchor="middle" class="node-title" style="fill:#ffffff;">target-app/server — Estado do Jogo + Atestação Criptográfica (Fase 5)</text>
+  <text x="380" y="393" text-anchor="middle" class="node-title" style="fill:#ffffff;">target-app/server — Estado do Jogo + Atestação Criptográfica</text>
   <text x="380" y="406" text-anchor="middle" class="node-sub" style="fill:#dbeafe;">Validação de integridade, nonces únicos e lista branca de hashes .text</text>
 
   <path d="M 80 312 L 80 395 L 168 395" fill="none" stroke="#1b365d" stroke-width="1.5" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
@@ -116,7 +116,7 @@ ARCHITECTURE_SVG = """
 CSS_STYLE = """
 @page {
     size: A4;
-    margin: 2.3cm 1.9cm 2.2cm 1.9cm;
+    margin: 2.4cm 1.9cm 2.4cm 1.9cm;
     @top-left {
         content: "AegisGuard — Relatório Técnico Evolutivo";
         font-family: "Liberation Sans", "DejaVu Sans", sans-serif;
@@ -124,7 +124,7 @@ CSS_STYLE = """
         color: #64748b;
         border-bottom: 0.6pt solid #cbd5e1;
         padding-bottom: 4pt;
-        margin-bottom: 8pt;
+        margin-bottom: 10pt;
     }
     @top-right {
         content: "Ano Letivo 2026/2027";
@@ -133,7 +133,7 @@ CSS_STYLE = """
         color: #64748b;
         border-bottom: 0.6pt solid #cbd5e1;
         padding-bottom: 4pt;
-        margin-bottom: 8pt;
+        margin-bottom: 10pt;
     }
     @bottom-left {
         content: "Nelson Delgado, n.º 123525";
@@ -141,7 +141,8 @@ CSS_STYLE = """
         font-size: 8.5pt;
         color: #64748b;
         border-top: 0.6pt solid #cbd5e1;
-        padding-top: 4pt;
+        padding-top: 5pt;
+        margin-top: 10pt;
     }
     @bottom-right {
         content: "Página " counter(page) " de " counter(pages);
@@ -149,7 +150,8 @@ CSS_STYLE = """
         font-size: 8.5pt;
         color: #475569;
         border-top: 0.6pt solid #cbd5e1;
-        padding-top: 4pt;
+        padding-top: 5pt;
+        margin-top: 10pt;
     }
 }
 
@@ -307,6 +309,9 @@ h4.layer-val {
 
 p {
     margin: 0 0 8pt 0;
+    orphans: 4;
+    widows: 4;
+    break-inside: avoid;
 }
 
 ul, ol {
@@ -315,7 +320,10 @@ ul, ol {
 }
 
 li {
-    margin-bottom: 3.5pt;
+    margin-bottom: 4pt;
+    orphans: 3;
+    widows: 3;
+    break-inside: avoid;
 }
 
 blockquote {
@@ -325,6 +333,7 @@ blockquote {
     border-left: 3pt solid #1b365d;
     color: #0f172a;
     font-style: italic;
+    break-inside: avoid;
 }
 
 blockquote p {
@@ -580,6 +589,8 @@ def enhance_body_html(body_md: str) -> str:
         "Acrónimos e Abreviaturas",
         "Índice",
         "1. Introdução",
+        "9. Limitações atuais e fronteiras de confiança",
+        "10. Conclusões preliminares",
         "Referências",
     ]:
         html = html.replace(

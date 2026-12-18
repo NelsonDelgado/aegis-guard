@@ -157,19 +157,16 @@ Delivered and validated (`make test-phase4` and Scenario 6 of `make demo`):
   - Exposes `/dev/aegis` (`AEGIS_IOC_VERSION` and `AEGIS_IOC_SCAN_VMA` over `kvzalloc`-backed `9016`-byte requests), wired into `aegis-daemon` via `LKM_STATUS` and `VMA_SCAN <pid>` commands.
 - `redteam-suite/shellcode-injector`: benign self-contained VMA test harness (`--mode rwx`, `--mode wx`, `--mode untrusted-lib`) proving zero false positives on clean `aegis-client` (`38` VMAs, `7` exec) and exact address/path detection on every anomalous VMA.
 
-### Phase 5 (Next): Cryptographic remote attestation (Kernel <-> Bytecode VM <-> Server)
+### Phase 5 (Done): Cryptographic remote attestation (Kernel <-> Bytecode VM <-> Server)
 
-Goal: Close the trust loop so unloading the kernel guard, killing the daemon, or patching userspace checks is caught server-side.
+Goal: Close the trust loop so unloading the kernel guard, killing the daemon, or patching and re-stamping userspace checks is caught server-side.
 
-Deliverables:
-- Periodic challenge-response protocol between `target-app/server` (Rust) and `target-app/client`:
-  1. Server issues a fresh random 64-bit `nonce` per attestation cycle.
-  2. Client queries Ring-0 telemetry from `aegis-daemon` (eBPF LSM health, block counters, and LKM VMA cleanliness flags).
-  3. The Phase 2 Bytecode VM combines `nonce + hash(.text) + kernel report + session key` to compute an attestation MAC.
-  4. Server verifies the MAC, checks `hash(.text)` against allowed official build digests, and revokes sessions on mismatch, timeout, or missing kernel telemetry.
-- Validation: Unloading the LKM (`rmmod`), stopping `aegis-daemon`, or re-stamping a modified client binary causes the server to reject the session.
+Delivered and validated (`make test-phase5` and Scenario 7 of `make demo`):
+- `kernel-guard/daemon` (`ATTEST_REPORT <pid> <nonce>`): verifies eBPF LSM activity, `PROTECTED_PIDS` membership, `/dev/aegis` LKM presence, and live Maple Tree `VMA_SCAN` cleanliness, signing `(nonce, pid, kernel_flags)` with a keyed kernel attestation MAC.
+- `target-app/client` (`--daemon-sock`, `--attest`, `--print-text-hash`, interactive `attest`): performs `CHALLENGE` -> `runtime-guard` `.text` SHA-256 -> daemon `ATTEST_REPORT` -> Phase 2 Bytecode VM `aegis_vm_compute_token()` -> `ATTEST`.
+- `target-app/server` (`AEGIS_REQUIRE_ATTESTATION=1`, `AEGIS_ALLOWED_TEXT_HASHES`, `AEGIS_ATTEST_TTL_SECS`): issues single-use `/dev/urandom` 64-bit nonces (blocking replay), verifies both `kernel_mac` and `vm_mac`, validates all kernel health bits and the `.text` SHA-256 build allowlist, and revokes sessions on mismatch, unloaded LKM, unreachable daemon, or expiration.
 
-### Phase 6: Expanded Red Team suite and Purple Team hardening loop
+### Phase 6 (Next): Expanded Red Team suite and Purple Team hardening loop
 
 Goal: Go beyond happy-path tests by running both blocked baseline attacks and realistic advanced bypasses, then implementing concrete mitigations for every bypass that succeeds inside the software threat boundary.
 

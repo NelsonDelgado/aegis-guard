@@ -1,6 +1,6 @@
 # AegisGuard: Arquitetura de Anti-Tamper e Anti-Cheat em Kernel Linux
 
-**Relatório Técnico Evolutivo (Fases 0 a 4 concluídas; Fases 5 a 7 em desenvolvimento)**
+**Relatório Técnico Evolutivo (Fases 0 a 5 concluídas; Fases 6 e 7 em desenvolvimento)**
 
 **Autor:** Nelson Delgado, n.º 123525  
 **Área:** Tecnologias Digitais e Segurança da Informação  
@@ -11,8 +11,8 @@
 | Versão | Data / Marco | Fases documentadas | Estado |
 | :--- | :--- | :--- | :--- |
 | v0.3 | Conclusão da Fase 3 | Fases 0, 1, 2 e 3 (validadas em laboratório) | Concluída |
-| v0.4 | Conclusão da Fase 4 | Acrescenta LKM (Maple Tree VMA `/dev/aegis`) e validação de `RWX`, `W^X` e bibliotecas não confiáveis | Atual |
-| v0.5 (prevista) | Conclusão da Fase 5 | Acrescenta atestação remota criptográfica | Planeada |
+| v0.4 | Conclusão da Fase 4 | Acrescenta LKM (Maple Tree VMA `/dev/aegis`) e validação de `RWX`, `W^X` e bibliotecas não confiáveis | Concluída |
+| v0.5 | Conclusão da Fase 5 | Acrescenta atestação remota criptográfica (Servidor Rust <-> VM de bytecode <-> Telemetria de kernel) | Atual |
 | v0.6 (prevista) | Conclusão da Fase 6 | Acrescenta bypasses Red Team avançados e mitigações Purple Team | Planeada |
 | v1.0 (prevista) | Conclusão da Fase 7 | Acrescenta laboratório QEMU (DMA/hipervisor) e modelo de ameaças final | Planeada |
 
@@ -24,7 +24,7 @@ Os programas que correm no computador de um utilizador, como videojogos competit
 
 O projeto **AegisGuard** estuda, constrói e valida estas duas camadas num laboratório controlado em Linux, sempre contra uma aplicação cliente-servidor de autoria própria dentro de máquinas virtuais isoladas. A metodologia segue ciclos iterativos de ataque e defesa: primeiro executa-se um ataque real contra o programa desprotegido para observar a falha; depois implementa-se a camada defensiva correspondente; por fim repete-se exatamente o mesmo ataque para comprovar o bloqueio ou a deteção.
 
-Este documento acompanha a evolução do projeto fase a fase. Foi escrito para dois perfis de leitura em simultâneo. Cada capítulo abre com uma explicação em linguagem corrente, apoiada em analogias do dia a dia, para que qualquer pessoa sem formação em informática compreenda o que está em causa. De seguida apresenta o detalhe técnico completo, com arquitetura, estruturas internas do sistema Linux, métricas reais de engenharia reversa e resultados experimentais das Fases 0 a 4. Até ao momento foram concluídas cinco etapas: a criação do laboratório e dos ataques de base (Fase 0), a autoproteção em espaço de utilizador (Fase 1), a ofuscação de compilador e máquina virtual de bytecode (Fase 2), o bloqueio de acessos externos no kernel através de eBPF LSM em Rust (Fase 3) e o módulo de kernel Linux em C para inspeção de áreas de memória virtual via Maple Tree (Fase 4). As Fases 5 a 7 irão estender o sistema à atestação remota criptográfica, a testes de evasão avançados e à simulação de ataques de hardware e hipervisor.
+Este documento acompanha a evolução do projeto fase a fase. Foi escrito para dois perfis de leitura em simultâneo. Cada capítulo abre com uma explicação em linguagem corrente, apoiada em analogias do dia a dia, para que qualquer pessoa sem formação em informática compreenda o que está em causa. De seguida apresenta o detalhe técnico completo, com arquitetura, estruturas internas do sistema Linux, métricas reais de engenharia reversa e resultados experimentais das Fases 0 a 5. Até ao momento foram concluídas seis etapas: a criação do laboratório e dos ataques de base (Fase 0), a autoproteção em espaço de utilizador (Fase 1), a ofuscação de compilador e máquina virtual de bytecode (Fase 2), o bloqueio de acessos externos no kernel através de eBPF LSM em Rust (Fase 3), o módulo de kernel Linux em C para inspeção de áreas de memória virtual via Maple Tree (Fase 4) e o protocolo de atestação remota criptográfica entre servidor, VM de bytecode e telemetria de kernel (Fase 5). As Fases 6 e 7 irão estender o sistema a testes de evasão avançados (Purple Team) e à simulação de ataques de hardware e hipervisor em QEMU.
 
 **Palavras-chave:** Anti-Tamper, Anti-Cheat, Segurança em Linux, Engenharia Reversa, LLVM, Máquina Virtual de Bytecode, eBPF LSM, Red Team, Defesa em Profundidade.
 
@@ -94,11 +94,12 @@ Para facilitar a leitura tanto a público não técnico como a leitores especial
    6.3. Fase 2: Ofuscação em compilação (LLVM 18) e máquina virtual de bytecode  
    6.4. Fase 3: Proteção em Ring 0 com eBPF LSM em Rust/Aya  
    6.5. Fase 4: Módulo de kernel Linux (LKM) para inspeção Maple Tree VMA  
-   6.6. Fases em desenvolvimento (Fases 5 a 7)  
+   6.6. Fase 5: Atestação remota criptográfica (Kernel, VM de Bytecode e Servidor)  
+   6.7. Fases em desenvolvimento (Fases 6 e 7)  
 7. Aplicação a casos simulados: demonstração Antes vs. Depois  
 8. Avaliação da solução, indicadores e reavaliação de risco  
    8.1. Métricas de engenharia reversa e desempenho  
-   8.2. Matriz consolidada de validação (Fases 0 a 4)  
+   8.2. Matriz consolidada de validação (Fases 0 a 5)  
    8.3. Reavaliação qualitativa do risco  
 9. Limitações atuais e fronteiras de confiança  
 10. Conclusões preliminares  
@@ -279,14 +280,14 @@ flowchart TD
         SRV["Servidor de Jogo + Verificador de Atestacao (Rust)"]
     end
 
-    PROC <-- "Protocolo TCP + Atestacao Assinada (Fase 5)" --> SRV
+    PROC <-- "Protocolo TCP + Atestacao Assinada" --> SRV
 ```
 
 *Figura 1: Arquitetura global do AegisGuard, ilustrando o fluxo desde a compilação protegida até à defesa em Ring 0, atestação remota e laboratório fora de banda.*
 
 ### 5.2. Principais decisões de engenharia e justificação
 
-A tabela seguinte documenta as principais opções arquiteturais tomadas até à Fase 4, comparando cada escolha com a alternativa descartada.
+A tabela seguinte documenta as principais opções arquiteturais tomadas até à Fase 5, comparando cada escolha com a alternativa descartada.
 
 | Decisão adotada | Alternativa considerada | Justificação técnica |
 | :--- | :--- | :--- |
@@ -297,6 +298,7 @@ A tabela seguinte documenta as principais opções arquiteturais tomadas até à
 | Plugin LLVM 18 com anotação explícita `annotate("aegis_protect")` | Ofuscar cegamente 100% do binário, incluindo bibliotecas de sistema | Permite concentrar o custo de desempenho e a complexidade apenas nas funções sensíveis (`can_shoot`, `verify_license_key`, `print_protected_banner`), mantendo o resto do programa estável e mensurável. |
 | VM de bytecode com tabela de 18 *opcodes* aleatória por build | Conjunto fixo de instruções virtuais | Obriga um analista a reaprender o mapeamento de instruções em cada nova compilação do binário e impede a reutilização direta de descompiladores estáticos. |
 | Dois executáveis lado a lado (`aegis-client-baseline` e `aegis-client`) | Substituir o binário desprotegido pelo protegido | Permite comparar objetivamente o mesmo ataque antes e depois da defesa, tanto nos testes automatizados como no Ghidra e na demonstração `make demo`. |
+| Duplo MAC na atestação (MAC do daemon em Ring 0 + MAC da VM de bytecode + lista branca `.text` no servidor) | Confiar apenas num selo local ou num único token do cliente | Impede que resselar localmente o binário, desligar o `aegis-daemon`, descarregar o LKM ou repetir pacotes antigos passe pela validação do servidor. |
 
 ### 5.3. Faseamento do projeto (Fases 0 a 7)
 
@@ -307,8 +309,8 @@ A tabela seguinte documenta as principais opções arquiteturais tomadas até à
 | 2 | Ofuscação em compilação (LLVM 18: CFF + cifra de strings) e VM de bytecode (18 *opcodes*) | R3 | Concluída |
 | 3 | Proteção em Ring 0 com eBPF LSM em Rust/Aya (`ptrace`, `file_open`, `task_kill`) e daemon RingBuf | R2, R5 | Concluída |
 | 4 | Módulo de kernel LKM em C (inspeção Maple Tree VMA `/dev/aegis`, lista branca) e harness de validação | R6 | Concluída |
-| 5 | Atestação remota criptográfica (Servidor Rust <-> VM de bytecode <-> Telemetria de kernel) | R1 (resselagem), R7 | Próxima fase |
-| 6 | Suite Red Team avançada (resselagem, `memfd_create`, W^X, TOCTOU, replay) e ciclo Purple Team | R1, R4, R5, R6, R7 | Planeada |
+| 5 | Atestação remota criptográfica (Servidor Rust <-> VM de bytecode <-> Telemetria de kernel) | R1 (resselagem), R7 | Concluída |
+| 6 | Suite Red Team avançada (resselagem, `memfd_create`, W^X, TOCTOU, replay) e ciclo Purple Team | R1, R4, R5, R6, R7 | Próxima fase |
 | 7 | Laboratório QEMU de DMA físico simulado e deteção de hipervisor em Ring -1 + modelo de ameaças | R8 | Planeada |
 
 ---
@@ -491,12 +493,53 @@ O carregamento do módulo (`sudo insmod aegis_lkm.ko`), a inspeção via `aegis-
 
 ---
 
-### 6.6. Fases em desenvolvimento (Fases 5 a 7)
+### 6.6. Fase 5: Atestação remota criptográfica (Kernel, VM de Bytecode e Servidor)
 
-Este relatório será expandido após a conclusão de cada uma das três fases restantes do plano (`docs/plan.md`):
+#### Explicação simples
 
-- **Fase 5 (próxima):** protocolo de atestação remota criptográfica entre o servidor Rust, a máquina virtual de bytecode e a telemetria de kernel (incluindo o estado `VMA_CLEAN` do LKM e contadores do eBPF LSM), garantindo que desligar o `aegis-daemon`, remover o LKM ou resselar um binário adulterado leva à revogação da sessão pelo servidor.
-- **Fase 6:** suite Red Team avançada (`redteam-suite/advanced-bypasses/`) dedicada a demonstrar bypasses reais (resselagem local, `memfd_create` sem ficheiro em disco, W^X, condição de corrida TOCTOU no arranque e repetição de pacotes), seguidos de hardening concreto e nova verificação.
+Até à Fase 4, todas as defesas funcionavam dentro do computador do utilizador. Isso deixava em aberto duas manobras óbvias para quem tem controlo total sobre a sua própria máquina:
+
+1. **Resselar um ficheiro adulterado:** um atacante modifica `verify_license_key()` no disco e corre novamente a ferramenta de selagem (`aegis-stamp`) para gravar uma nova "impressão digital" falsa dentro do executável. Para o próprio programa, tudo parece bater certo.
+2. **Desligar a segurança antes de jogar:** como o utilizador pode ter permissões de administrador (`root`), pode simplesmente desligar o serviço `aegis-daemon` ou remover o módulo de kernel `aegis_lkm` com `rmmod`.
+
+A Fase 5 fecha esta brecha transferindo a palavra final para o **servidor remoto**, que o atacante não controla. Podemos pensar neste mecanismo como uma inspeção surpresa por videoconferência: antes de autorizar qualquer jogada (`SHOOT` ou `CLAIM_BONUS`), o servidor envia um código aleatório único (como pedir para mostrar o jornal do dia). O cliente tem de reunir, no momento, a sua impressão digital de código (`.text` SHA-256), um relatório assinado pelo vigia de kernel confirmando que o eBPF LSM e o módulo LKM estão ativos e que a memória VMA está limpa, e calcular um selo criptográfico dentro da máquina virtual de bytecode da Fase 2. Se o servidor vir uma impressão digital desconhecida (binário resselado), falta do módulo LKM, daemon desligado ou um código repetido de uma sessão anterior, recusa imediatamente a sessão.
+
+#### Detalhe técnico e implementação
+
+O protocolo de atestação foi implementado de ponta a ponta sobre o servidor Rust, o `aegis-daemon` e o cliente C++20:
+
+- **Telemetria assinada em Ring 0 (`kernel-guard/daemon/src/main.rs`):**
+  - Novo comando `ATTEST_REPORT <pid> <nonce_hex>` no socket Unix. O daemon verifica se o PID consta de `PROTECTED_PIDS`, confirma se o eBPF LSM está ativo, consulta `lkm::query_lkm_version()` e executa um `VMA_SCAN` ao vivo sobre `/dev/aegis`.
+  - Constrói a máscara de estado de 64 bits `kernel_flags`: bit 0 (`EBPF_ACTIVE`), bit 1 (`PID_PROTECTED`), bit 2 (`LKM_ACTIVE`), bit 3 (`VMA_CLEAN`) e bits 16..31 com o contador acumulado de bloqueios em Ring 0. Assina `(nonce, pid, kernel_flags)` com um MAC de 4 rondas baseado em mistura FNV-1a (`0x0100_0000_01b3`) e chave `AEGIS_DAEMON_KEY`, devolvendo `flags` e `kmac`.
+- **Execução no cliente (`target-app/client/src/main.cpp`):**
+  - Adicionados os argumentos `--daemon-sock`, `--attest`, `--print-text-hash` e o comando interativo `attest`.
+  - Ao executar `perform_remote_attestation()`, o cliente pede `CHALLENGE` ao servidor, corre `aegis_guard_check_all()`, lê o SHA-256 em tempo real de `.text` (`aegis_guard_get_text_hash`), solicita `ATTEST_REPORT` ao `aegis-daemon`, combina os bits de kernel com os bits do `runtime-guard` e invoca `aegis_vm_compute_token(nonce, h0, h1, combined_flags)` dentro da VM de bytecode de 18 *opcodes* aleatórios.
+  - Envia `ATTEST <nonce> <pid> <sha256_text> <combined_flags> <vm_mac> <kernel_mac>` ao servidor.
+- **Verificador autoritativo (`target-app/server/src/main.rs`):**
+  - Ativado em modo estrito com `AEGIS_REQUIRE_ATTESTATION=1`, lista branca de compilações oficiais `AEGIS_ALLOWED_TEXT_HASHES` e validade temporal configurável (`AEGIS_ATTEST_TTL_SECS`). Sem atestação válida (ou após expiração), `SHOOT`, `RELOAD`, `HEAL` e `CLAIM_BONUS` são rejeitados com `ERR ATTESTATION_REQUIRED` ou `ERR ATTESTATION_EXPIRED`.
+  - Cada desafio `CHALLENGE` gera um `nonce` aleatório de 64 bits via `/dev/urandom`, consumido uma única vez e registado em `used_nonces` (bloqueando ataques de repetição com `ERR ATTEST_REPLAY_OR_NO_CHALLENGE`).
+  - Valida em sequência: integridade de `kernel_mac`, ausência de alertas em `runtime-guard`, estado integral do kernel (`EBPF_ACTIVE | PID_PROTECTED | LKM_ACTIVE | VMA_CLEAN`), pertença do SHA-256 `.text` à lista branca oficial e correspondência exata do `vm_mac` com a computação de referência da VM de bytecode.
+
+#### Validação experimental (`make test-phase5`)
+
+Todos os 6 testes automatizados passaram sobre a compilação selada (`.text` com `27 520` bytes, `baseline_traps=33`, SHA-256 oficial `652638f577708d1f...`):
+
+| Teste automatizado (`test_phase5.sh`) | Condição simulada | Decisão do servidor Rust |
+| :--- | :--- | :--- |
+| 1. Sessão não atestada | Cliente tenta `RELOAD` / `CLAIM_BONUS` antes de `ATTEST` | Bloqueado (`ERR ATTESTATION_REQUIRED`) |
+| 2. Atestação completa válida | Cliente oficial + eBPF LSM + LKM + VMA limpa + VM MAC | Aceite (`OK ATTESTED COUNT=1`); `SHOOT` e `CLAIM_BONUS` desbloqueados (`SCORE=525`) |
+| 3. Remoção do LKM a meio da sessão | `sudo rmmod aegis_lkm` seguido de nova atestação | Rejeitado (`ERR ATTEST_LKM_MISSING`) e sessão revogada (`ERR ATTESTATION_REQUIRED`) |
+| 4. Daemon desligado / inalcançável | Socket do `aegis-daemon` ausente | Rejeitado (`ERR ATTEST_INVALID_KERNEL_MAC`) |
+| 5. Binário adulterado e resselado | `elf-patcher` + `aegis-stamp` (passou Fase 1 local com `WRONG-KEY`) | Rejeitado pela lista branca `.text` (`ERR ATTEST_UNTRUSTED_TEXT_HASH`) |
+| 6. Forja de MAC e repetição de nonce | Cliente TCP em Python envia MAC falso e repete o mesmo nonce | Rejeitado (`ERR ATTEST_INVALID_KERNEL_MAC` e `ERR ATTEST_REPLAY_OR_NO_CHALLENGE`) |
+
+---
+
+### 6.7. Fases em desenvolvimento (Fases 6 e 7)
+
+Este relatório será expandido após a conclusão das duas fases finais do plano (`docs/plan.md`):
+
+- **Fase 6 (próxima):** suite Red Team avançada (`redteam-suite/advanced-bypasses/`) dedicada a demonstrar bypasses reais (resselagem local, `memfd_create` sem ficheiro em disco, W^X, condição de corrida TOCTOU no arranque e repetição de pacotes), seguidos de hardening concreto, nova verificação e matriz automatizada `make test-all`.
 - **Fase 7:** laboratório QEMU para simulação de acesso físico à RAM fora de banda (DMA) e deteção de hipervisores em Ring -1 (`CPUID`, DMI, canal lateral de temporização `RDTSC` + `CPUID`, auditoria IOMMU/PCIe e autoridade estrita do servidor), culminando no modelo de ameaças final (`docs/threat-model.md`).
 
 ---
@@ -505,9 +548,9 @@ Este relatório será expandido após a conclusão de cada uma das três fases r
 
 Para permitir que tanto utilizadores não técnicos como avaliadores técnicos observem de forma imediata o efeito de cada defesa, o projeto inclui o guião interativo `redteam-suite/demo_attacks.sh` (executável com `make demo` ou com pausas pedagógicas através de `bash redteam-suite/demo_attacks.sh --pause`).
 
-O guião arranca o servidor autoritativo e percorre sequencialmente seis cenários reais. Em cada cenário executa primeiro o ataque contra `aegis-client-baseline` (ou sem o módulo de kernel ativo, `[BEFORE]`), mostrando o comprometimento, e logo de seguida repete o mesmo cenário contra a pilha protegida (`[AFTER]`), terminando com uma explicação curta do motivo técnico (`[WHY]`).
+O guião arranca o servidor autoritativo e percorre sequencialmente sete cenários reais. Em cada cenário executa primeiro o ataque contra `aegis-client-baseline` (ou sem a defesa da respetiva fase ativa, `[BEFORE]`), mostrando o comprometimento, e logo de seguida repete o mesmo cenário contra a pilha protegida (`[AFTER]`), terminando com uma explicação curta do motivo técnico (`[WHY]`).
 
-| Cenário na demonstração (`make demo`) | Antes (Baseline / Sem LKM) | Depois (Pilha AegisGuard Fases 1-4) | Mecanismo decisivo |
+| Cenário na demonstração (`make demo`) | Antes (Baseline / Sem defesa da fase) | Depois (Pilha AegisGuard Fases 1-5) | Mecanismo decisivo |
 | :--- | :--- | :--- | :--- |
 | 1. Patch estático em `verify_license_key()` | `WRONG-KEY` aceite (6 bytes alterados) | Bloqueado com código de saída `42` (`TEXT_HASH`) | Selo SHA-256 de `.text` verificado via `dl_iterate_phdr` |
 | 2. Hooking `LD_PRELOAD` furtivo (`AEGIS_HOOK_UNSET_ENV=1`) | `libhook.so` intercetou `send()` na rede | Bloqueado com código de saída `42` (`LD_PRELOAD\|SYMBOL_HOOK`) | Inspeção de objetos carregados e origem de símbolos via `dlsym`/`dladdr` |
@@ -515,8 +558,9 @@ O guião arranca o servidor autoritativo e percorre sequencialmente seis cenári
 | 4. Leitura e escrita na RAM (`mem-reader`) | `HP: 100 -> 9999` e `SCORE: 0 -> 133700` | Bloqueado em Ring 0 com `EPERM` + alerta RingBuf | Ganchos `lsm/file_open` (`procfs`) e `lsm/ptrace_access_check` |
 | 5. Depuração ao vivo (`gdb -p`), `0xCC` e `SIGSTOP` | GDB anexado e processo congelado sem erro | Bloqueado em Ring 0 (`EPERM`) e Ring 3 (exit `42`) + alerta RingBuf | Ganchos `lsm/ptrace_access_check`, `lsm/task_kill` e `runtime-guard` |
 | 6. Memória anónima executável (`RWX` / `W^X`) e `.so` em `/tmp/` | Código anónimo corre sem erro; `W^X` não deixa páginas `RWX` | Detetado em Ring 0 (`RWX\|ANON_EXEC`, `ANON_EXEC`, `UNTRUSTED_PATH`) com endereço exato | LKM `aegis_lkm.ko` (`/dev/aegis`) com travessia Maple Tree e `d_path()` |
+| 7. Binário resselado e remoção do LKM (`rmmod`) | Patch + `aegis-stamp` contornam Fase 1 local (`WRONG-KEY` aceite) | Rejeitado no servidor (`ERR ATTEST_UNTRUSTED_TEXT_HASH` e `ERR ATTEST_LKM_MISSING`) | Atestação remota Fase 5 (nonce único, MAC do kernel, VM MAC e lista branca `.text`) |
 
-Ficou definido como regra permanente do projeto que todos os cenários das Fases 5 a 7 serão incorporados nesta mesma demonstração comparativa à medida que forem implementados.
+Ficou definido como regra permanente do projeto que todos os cenários das Fases 6 e 7 serão incorporados nesta mesma demonstração comparativa à medida que forem implementados.
 
 ---
 
@@ -524,45 +568,46 @@ Ficou definido como regra permanente do projeto que todos os cenários das Fases
 
 ### 8.1. Métricas de engenharia reversa e desempenho
 
-A tabela seguinte resume os indicadores objetivos recolhidos nas Fases 0 a 4 sobre o mesmo código-fonte do cliente (`target-app/client/src/main.cpp`), compilado com Clang/LLVM `18.1.3` em Ubuntu 24.04 (`x86_64`), e sobre o módulo de kernel `aegis_lkm.ko`.
+A tabela seguinte resume os indicadores objetivos recolhidos nas Fases 0 a 5 sobre o mesmo código-fonte do cliente (`target-app/client/src/main.cpp`), compilado com Clang/LLVM `18.1.3` em Ubuntu 24.04 (`x86_64`), o módulo de kernel `aegis_lkm.ko` e o servidor de atestação em Rust.
 
-| Indicador medido | Baseline (Fase 0) | Protegido (Fases 1-4) | Interpretação técnica |
+| Indicador medido | Baseline (Fase 0) | Protegido (Fases 1-5) | Interpretação técnica |
 | :--- | :--- | :--- | :--- |
 | Strings sensíveis em texto limpo (`.rodata`) | `3 / 3` | `0 / 3` | Eliminação de literais diretos na inspeção com `strings` e Ghidra |
 | Instruções em `can_shoot()` | `11` (`3` ramos) | `75` (`20` ramos) | Aumento de `6,8x` em instruções e `6,7x` em ramificações devido ao CFF |
 | Instruções em `verify_license_key()` | `36` (`8` ramos) | `78` (`17` ramos) + `632` (`aegis_vm_exec`) | Lógica crítica movida para interpretador virtual com 18 opcodes variáveis |
 | Instruções em `print_protected_banner()` | `7` (`2` ramos) | `38` (`2` ramos) | Adição da rotina de decifragem em *stack* (`__aegis_decrypt_str`) |
-| Dimensão total da secção `.text` | N/A (Fase 1: `19 872` B) | `24 240` B | Crescimento de `4 368` bytes (+22%) para CFF, decifragem e VM completa |
+| Dimensão total da secção `.text` | N/A (Fase 1: `19 872` B) | `27 520` B (Fase 5) | Inclui CFF, VM de bytecode e lógica cliente de atestação (`baseline_traps=33`) |
 | Falsos positivos na inspeção LKM VMA | N/A | `0` em `38` VMAs (`7` executáveis) | `[vdso]`, executável principal e bibliotecas em `/lib` e `/usr/lib` validados sem ruído |
-| Tempo da rotina de temporização anti-debug | N/A | `14 us` (execução limpa) | Sobrecarga desprezável no arranque do cliente em utilização normal |
-| Taxa de bloqueio/deteção nos testes Fases 1-4 | `0%` (todos os vetores passam) | `100%` (Fases 1 a 4 validadas) | Validado em regressão por `test_phase1.sh` até `test_phase4.sh` e `make demo` |
+| Tempo da rotina de temporização anti-debug | N/A | `13-15 us` (execução limpa) | Sobrecarga desprezável no arranque do cliente em utilização normal |
+| Taxa de bloqueio/deteção nos testes Fases 1-5 | `0%` (todos os vetores passam) | `100%` (Fases 1 a 5 validadas) | Validado em regressão por `test_phase0.sh` até `test_phase5.sh` e `make demo` |
 
-### 8.2. Matriz consolidada de validação (Fases 0 a 4)
+### 8.2. Matriz consolidada de validação (Fases 0 a 5)
 
-| Vetor de ataque | Ferramenta PoC | Estado na Fase 0 | Estado após Fase 4 | Endurecimento adicional planeado |
+| Vetor de ataque | Ferramenta PoC | Estado na Fase 0 | Estado após Fase 5 | Endurecimento adicional planeado |
 | :--- | :--- | :---: | :---: | :--- |
-| Patch estático ELF `.text` | `elf-patcher` | Comprometido | Bloqueado (Ring 3, exit `42`) | Fase 5/6: lista branca de hashes `.text` no servidor contra resselagem |
+| Patch estático ELF `.text` (e resselagem local) | `elf-patcher` + `aegis-stamp` | Comprometido | Bloqueado em Ring 3 (exit `42`) e no servidor (`ERR ATTEST_UNTRUSTED_TEXT_HASH`) | Fase 6: automação na suite adversária Purple Team |
 | Extração de segredos e CFG | `strings` / Ghidra | Comprometido | Mitigado (LLVM + VM) | Fase 7: análise de limites perante execução simbólica |
 | Hooking `LD_PRELOAD` (normal e furtivo) | `ld-preload-hook` | Comprometido | Bloqueado (Ring 3, exit `42`) | Fase 6: teste dedicado com `memfd_create` sem ficheiro em disco |
 | Leitura/escrita `/proc/<pid>/mem` e `maps` | `mem-reader` | Comprometido | Bloqueado (Ring 0, `EPERM`) | Fase 7: comparação com acesso DMA físico fora de banda |
 | `process_vm_readv()` e `gdb -p` | PoC syscall / GDB | Comprometido | Bloqueado (Ring 0, `EPERM`) | Fase 6: mitigação da condição de corrida TOCTOU no arranque |
 | Congelamento externo `SIGSTOP` | `kill -STOP` | Comprometido | Bloqueado (Ring 0, `EPERM`) | Coberto em Ring 0 |
-| Memória anónima executável (`RWX` e `W^X`) | `shellcode-injector` (`rwx`/`wx`) | Sem deteção | Detetado em Ring 0 (LKM `/dev/aegis`) | Fase 5: revogação automática da sessão no servidor via atestação |
-| Biblioteca partilhada fora de caminhos confiáveis (`/tmp/`) | `shellcode-injector` (`untrusted-lib`) | Sem deteção | Detetado em Ring 0 (`UNTRUSTED_PATH`) | Fase 5/6: validação contínua ligada à atestação e teste `memfd:` |
+| Memória anónima executável (`RWX` e `W^X`) | `shellcode-injector` (`rwx`/`wx`) | Sem deteção | Detetado em Ring 0 (LKM) e revogado na atestação (`VMA_CLEAN=0`) | Fase 6: teste de evasão `memfd_create` |
+| Biblioteca partilhada fora de caminhos confiáveis (`/tmp/`) | `shellcode-injector` (`untrusted-lib`) | Sem deteção | Detetado em Ring 0 (`UNTRUSTED_PATH`) e refletido na atestação | Coberto em Ring 0 + servidor |
+| Remoção do LKM, daemon desligado, forja MAC ou replay | `test_phase5.sh` / cliente TCP | Sem proteção | Rejeitado no servidor (`ERR ATTEST_LKM_MISSING`, `INVALID_KERNEL_MAC`, `REPLAY`) | Fase 6: suite consolidada `make test-all` |
 
 ### 8.3. Reavaliação qualitativa do risco
 
-Mantendo exatamente a escala da secção 4.2 (P x I, de 1 a 25), a tabela abaixo compara o risco inicial (Fase 0) com o risco residual após a conclusão das Fases 1 a 4. Os riscos ainda não endereçados permanecem no valor original para refletir com rigor o estado real do projeto.
+Mantendo exatamente a escala da secção 4.2 (P x I, de 1 a 25), a tabela abaixo compara o risco inicial (Fase 0) com o risco residual após a conclusão das Fases 1 a 5.
 
-| ID | Risco | Inicial (Fase 0) | Após Fase 4 | Fundamento da redução (ou motivo da manutenção) |
+| ID | Risco | Inicial (Fase 0) | Após Fase 5 | Fundamento da redução (ou motivo da manutenção) |
 | :--- | :--- | :---: | :---: | :--- |
-| R1 | Alteração estática em `.text` | 5 x 4 = 20 (crítico) | 2 x 4 = 8 (médio) | O selo SHA-256 deteta qualquer patch simples; mantém-se risco médio até à Fase 5 porque um atacante pode resselar localmente o binário |
-| R2 | Leitura/escrita externa na RAM (`proc`/`vm_rw`) | 5 x 5 = 25 (crítico) | 2 x 4 = 8 (médio) | Bloqueado em Ring 0 por eBPF LSM com alertas RingBuf; resta a janela de arranque (TOCTOU, Fase 6) e o caso de utilizador `root` desligar o daemon (Fase 5) |
+| R1 | Alteração estática em `.text` (incluindo resselagem) | 5 x 4 = 20 (crítico) | 1 x 3 = 3 (baixo) | Selo SHA-256 local aliado à lista branca de hashes `.text` no servidor e MAC da VM impede até binários resselados |
+| R2 | Leitura/escrita externa na RAM (`proc`/`vm_rw`) | 5 x 5 = 25 (crítico) | 2 x 3 = 6 (médio) | Bloqueado em Ring 0 por eBPF LSM com alertas RingBuf e validado na atestação; resta a janela TOCTOU de arranque (Fase 6) |
 | R3 | Extração de segredos e RE estática | 5 x 3 = 15 (alto) | 2 x 2 = 4 (baixo) | Zero literais em `.rodata`, CFF com predicados opacos e VM de 18 opcodes aleatórios por compilação |
 | R4 | Hooking `LD_PRELOAD` / GOT | 4 x 4 = 16 (alto) | 2 x 3 = 6 (médio) | Detetado em Ring 3 mesmo em modo furtivo e reforçado pela lista branca de caminhos executáveis do LKM em Ring 0 |
 | R5 | Depuração ao vivo (`gdb -p`, `0xCC`, `SIGSTOP`) | 4 x 4 = 16 (alto) | 2 x 3 = 6 (médio) | Cobertura dupla em Ring 3 (prologues, `0xCC`, `TracerPid`, timing) e Ring 0 (`ptrace_access_check`, `task_kill`) |
-| R6 | Injeção em memória anónima (`RWX` / W^X / `memfd:`) | 3 x 5 = 15 (alto) | 2 x 3 = 6 (médio) | O LKM `/dev/aegis` deteta `RWX`, `W^X`, `/tmp/`, `memfd:` e `(deleted)` via Maple Tree; falta ainda vincular o resultado à revogação de sessão no servidor (Fase 5) e validar bypass `memfd_create` (Fase 6) |
-| R7 | Execução com daemon desligado / falta de atestação | 4 x 5 = 20 (crítico) | 4 x 5 = 20 (crítico) | Ainda não mitigado; será resolvido pela atestação criptográfica cliente-kernel-servidor na Fase 5 |
+| R6 | Injeção em memória anónima (`RWX` / W^X / `memfd:`) | 3 x 5 = 15 (alto) | 2 x 2 = 4 (baixo) | O LKM `/dev/aegis` deteta `RWX`, `W^X`, `/tmp/`, `memfd:` e `(deleted)` e liga diretamente o resultado (`VMA_CLEAN`) à atestação no servidor |
+| R7 | Execução com daemon/LKM desligado ou replay de rede | 4 x 5 = 20 (crítico) | 2 x 2 = 4 (baixo) | O servidor exige `ATTEST` com nonce único, MAC assinado pelo daemon (eBPF + LKM + VMA) e MAC da VM de bytecode antes de autorizar jogadas |
 | R8 | Ataques fora de banda (DMA físico / hipervisor Ring -1) | 2 x 5 = 10 (alto) | 2 x 5 = 10 (alto) | Fora do alcance de Ring 0 puro; será estudado e mitigado parcialmente na Fase 7 (IOMMU, `CPUID`/`RDTSC`, autoridade do servidor) |
 
 ---
@@ -571,9 +616,9 @@ Mantendo exatamente a escala da secção 4.2 (P x I, de 1 a 25), a tabela abaixo
 
 Um relatório técnico rigoroso precisa de declarar claramente o que o sistema ainda não resolve e aquilo que nenhum software de defesa consegue eliminar por completo:
 
-- **Falta de vínculo com o servidor (até à Fase 5):** um atacante com privilégios de administrador (`root`) na sua própria máquina pode simplesmente não iniciar o `aegis-daemon`, descarregar `aegis_lkm` com `rmmod` ou resselar um binário adulterado com uma cópia do `aegis-stamp`. Só a atestação remota da Fase 5 permite ao servidor recusar sessões onde a guarda de kernel não esteja ativa ou cujo resumo `.text` não conste da lista oficial.
+- **Chaves simétricas em laboratório:** na implementação atual da Fase 5, a chave do daemon (`AEGIS_DAEMON_KEY`) e o segredo da VM de bytecode são chaves simétricas embutidas para fins pedagógicos. Num produto comercial em produção, a atestação usaria provisionamento de chaves por sessão com TLS mútuo e raiz de confiança em hardware (TPM 2.0) para dificultar a extração da chave por um atacante com privilégios `root` persistentes.
 - **Janela de arranque (TOCTOU):** no estado atual, o PID do cliente é registado no `aegis-daemon` após o arranque do processo. Se um atacante lançar o cliente diretamente sob `gdb` no instante zero, pode atuar antes do registo no mapa `PROTECTED_PIDS`. Esta corrida será demonstrada e mitigada na Fase 6.
-- **Inspeção VMA sob pedido:** o módulo `aegis_lkm` deteta anomalias `RWX`, `W^X` e caminhos não confiáveis quando invocado por `VMA_SCAN`, mas ainda não dispara revogação periódica automática de sessão no servidor nem foi testado contra carregamento `memfd_create` real. Essas duas ligações entram nas Fases 5 e 6.
+- **Testes adversários avançados pendentes:** embora o LKM já inclua regras para `memfd:` e `(deleted)`, o ensaio dedicado de carregamento sem ficheiro (`memfd_create` + `dlopen`) e a automação completa de bypasses e mitigações pertencem à Fase 6.
 - **Limites inerentes da ofuscação em espaço de utilizador:** ofuscação de compilador e máquinas virtuais de bytecode não criam sigilo matemático absoluto; aumentam o custo em horas de engenharia reversa. Ferramentas de análise simbólica (como `angr`) ou rastreamento dinâmico dedicado conseguem, com esforço suficiente, reconstruir a lógica virtualizada.
 - **Fronteira física (DMA e hipervisores):** qualquer defesa que corra em Ring 0 depende da integridade do kernel e do hardware subjacente. Leituras diretas à RAM por dispositivos DMA sem isolamento IOMMU ou introspeção feita por um hipervisor em Ring -1 permanecem invisíveis aos ganchos LSM tradicionais, reforçando a necessidade de manter a autoridade crítica de negócio no servidor.
 
@@ -581,11 +626,11 @@ Um relatório técnico rigoroso precisa de declarar claramente o que o sistema a
 
 ## 10. Conclusões preliminares
 
-Nas cinco etapas já concluídas (Fases 0 a 4), o projeto AegisGuard transformou uma aplicação cliente-servidor vulnerável a seis vetores triviais numa arquitetura defensiva em duas camadas que combina proteção de binários em Ring 3 com controlo de acessos e inspeção de memória em Ring 0 no kernel Linux.
+Nas seis etapas já concluídas (Fases 0 a 5), o projeto AegisGuard completou o ciclo completo de defesa em profundidade em Linux, unindo proteção de binários em Ring 3, bloqueio e inspeção de memória em Ring 0 e verificação criptográfica no servidor autoritativo.
 
-Os resultados experimentais mostram o valor prático de sobrepor mecanismos diferentes. O `runtime-guard` (Fase 1) travou a adulteração estática de código e o hooking por `LD_PRELOAD`, mesmo quando o atacante apaga vestígios nas variáveis de ambiente. O plugin LLVM 18 e a máquina virtual de bytecode (Fase 2) eliminaram todas as strings sensíveis em `.rodata` e multiplicaram a complexidade do grafo de controlo no Ghidra, com um crescimento contido de `4 368` bytes na secção `.text`. Os ganchos eBPF LSM em Rust/Aya (Fase 3) bloquearam no próprio kernel a leitura e escrita da RAM, a anexação do GDB e o congelamento do processo, com telemetria em tempo real via `BPF_MAP_TYPE_RINGBUF`. Na Fase 4, o módulo LKM `aegis_lkm.ko` (`/dev/aegis`) completou a visibilidade em Ring 0, percorrendo a Maple Tree de `mm_struct` para detetar regiões `RWX`, mapeamentos anónimos `W^X` e bibliotecas carregadas de `/tmp/` sem falsos positivos sobre o cliente limpo.
+Os resultados experimentais mostram como cada camada cobre o ponto cego da anterior. O `runtime-guard` (Fase 1) travou o patch estático simples e o hooking por `LD_PRELOAD` furtivo. O plugin LLVM 18 e a máquina virtual de bytecode (Fase 2) removeram os segredos em texto limpo e ofuscaram o fluxo de controlo no Ghidra. Os ganchos eBPF LSM em Rust/Aya (Fase 3) bloquearam em Ring 0 o acesso externo à memória RAM, o `gdb -p` e o `SIGSTOP`, enquanto o módulo LKM `aegis_lkm.ko` (Fase 4) percorreu a Maple Tree de `mm_struct` para detetar páginas `RWX`, mapeamentos `W^X` e bibliotecas em `/tmp/` sem falsos positivos. Por fim, a atestação remota da Fase 5 fechou o ciclo de confiança: mesmo quando um atacante ressela um executável adulterado ou descarrega o módulo de kernel com `rmmod`, o servidor deteta a quebra e revoga a sessão antes de autorizar qualquer ação crítica.
 
-A análise de risco mostra igualmente o caminho que falta percorrer. Os riscos R7 (ausência de atestação remota ligando cliente, kernel e servidor) e R8 (acesso fora de banda por DMA ou hipervisor) continuam abertos de forma transparente e definem o trabalho das Fases 5 a 7. A cada fase concluída, este relatório, os testes automatizados e a demonstração interativa `make demo` serão atualizados para refletir o novo estado experimental do sistema.
+Restam duas fases finais com objetivos distintos e bem delimitados: a Fase 6 (testes adversários *Purple Team* com bypasses reais e mitigação de corridas TOCTOU e `memfd_create`) e a Fase 7 (laboratório QEMU dedicado à fronteira física de DMA e hipervisores em Ring -1). A cada marco concluído, este relatório, os testes automatizados e a demonstração interativa `make demo` serão atualizados com os respetivos resultados experimentais.
 
 ---
 

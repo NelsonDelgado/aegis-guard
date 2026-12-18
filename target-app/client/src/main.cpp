@@ -9,6 +9,8 @@
 #include "aegis_vm.h"
 #endif
 
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -112,6 +114,74 @@ int parse_kv_int(const std::string& line, const std::string& key, int fallback) 
     }
 }
 
+std::string parse_kv_str(const std::string& line, const std::string& key) {
+    std::string needle = key + "=";
+    auto pos = line.find(needle);
+    if (pos == std::string::npos) return "";
+    pos += needle.size();
+    auto end = line.find_first_of(" \t\r\n", pos);
+    return line.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
+}
+
+bool query_daemon_attest_report(const std::string& sock_path,
+                                pid_t pid,
+                                uint64_t nonce,
+                                uint64_t* out_flags,
+                                uint64_t* out_kmac,
+                                std::string* out_raw) {
+    *out_flags = 0;
+    *out_kmac = 0;
+    if (out_raw) *out_raw = "";
+
+    int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+
+    struct sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    if (sock_path.size() >= sizeof(addr.sun_path)) {
+        ::close(fd);
+        return false;
+    }
+    std::strncpy(addr.sun_path, sock_path.c_str(), sizeof(addr.sun_path) - 1);
+
+    if (::connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
+        ::close(fd);
+        return false;
+    }
+
+    char req[128];
+    int n = std::snprintf(req, sizeof(req), "ATTEST_REPORT %d 0x%016llx\n",
+                          static_cast<int>(pid),
+                          static_cast<unsigned long long>(nonce));
+    if (n <= 0 || ::send(fd, req, static_cast<size_t>(n), 0) != n) {
+        ::close(fd);
+        return false;
+    }
+
+    char buf[512] = {0};
+    ssize_t got = ::recv(fd, buf, sizeof(buf) - 1, 0);
+    ::close(fd);
+    if (got <= 0) return false;
+
+    std::string reply(buf, static_cast<size_t>(got));
+    while (!reply.empty() && (reply.back() == '\n' || reply.back() == '\r')) {
+        reply.pop_back();
+    }
+    if (out_raw) *out_raw = reply;
+    if (reply.rfind("ATTEST_REPORT ", 0) != 0) {
+        return false;
+    }
+
+    std::string flags_s = parse_kv_str(reply, "flags");
+    std::string kmac_s = parse_kv_str(reply, "kmac");
+    if (flags_s.empty() || kmac_s.empty()) {
+        return false;
+    }
+    *out_flags = std::strtoull(flags_s.c_str(), nullptr, 0);
+    *out_kmac = std::strtoull(kmac_s.c_str(), nullptr, 0);
+    return true;
+}
+
 void print_local_state() {
     // Use volatile reads so external /proc/<pid>/mem modifications are always observed immediately.
     const volatile aegis::PlayerState* st = &g_player_state;
@@ -148,6 +218,7 @@ void print_help() {
               << "  local              Show only local memory state (reflects external /proc/pid/mem edits)\n"
               << "  info               Print PID and key memory addresses for GDB/RE lab\n"
               << "  guard              Run userspace runtime-guard integrity & anti-debug checks\n"
+              << "  attest             Run Phase 5 cryptographic remote attestation (Kernel + VM + Server)\n"
               << "  token <hex_nonce>  Compute integrity attestation token inside Bytecode VM\n"
               << "  shoot              Fire at arena target (updates local & server state)\n"
               << "  reload             Reload ammo to 10\n"
@@ -179,6 +250,79 @@ bool enforce_runtime_guard(bool verbose) {
 #endif
 }
 
+bool perform_remote_attestation(aegis::TcpClient& client, const std::string& daemon_sock) {
+    client.send_line("CHALLENGE");
+    auto ch_line = client.recv_line();
+    if (!ch_line) {
+        std::cerr << "[ATTEST] Failed to receive CHALLENGE from server.\n";
+        return false;
+    }
+    std::string nonce_s = parse_kv_str(*ch_line, "NONCE");
+    if (nonce_s.empty()) {
+        std::cerr << "[ATTEST] Invalid server challenge: " << *ch_line << "\n";
+        return false;
+    }
+    uint64_t nonce = std::strtoull(nonce_s.c_str(), nullptr, 0);
+
+    uint32_t guard_flags = 0;
+    uint8_t text_hash[32] = {0};
+    char hash_hex[65] = {0};
+#ifdef AEGIS_ENABLE_RUNTIME_GUARD
+    AegisGuardReport report{};
+    guard_flags = aegis_guard_check_all(&report);
+    if (aegis_guard_get_text_hash(text_hash) != 0) {
+        guard_flags |= AEGIS_TAMPER_TEXT_HASH;
+    }
+    aegis_guard_format_hash(text_hash, hash_hex);
+#else
+    std::memset(hash_hex, '0', 64);
+    hash_hex[64] = '\0';
+#endif
+
+    uint64_t kernel_flags = 0;
+    uint64_t kernel_mac = 0;
+    std::string daemon_raw;
+    bool daemon_ok = query_daemon_attest_report(
+        daemon_sock, ::getpid(), nonce, &kernel_flags, &kernel_mac, &daemon_raw);
+    if (!daemon_ok) {
+        std::cout << "[ATTEST] Kernel daemon unreachable at " << daemon_sock
+                  << " (sending unverified telemetry to server).\n";
+    }
+
+    uint64_t combined_flags = (kernel_flags & ~0xFF00ULL) | (static_cast<uint64_t>(guard_flags & 0xFFu) << 8);
+    uint64_t h0 = 0, h1 = 0;
+    std::memcpy(&h0, text_hash, sizeof(h0));
+    std::memcpy(&h1, text_hash + 8, sizeof(h1));
+
+    uint64_t vm_mac = 0;
+#ifdef AEGIS_ENABLE_BYTECODE_VM
+    vm_mac = aegis_vm_compute_token(nonce, h0, h1, combined_flags);
+#endif
+
+    char req[320];
+    std::snprintf(req, sizeof(req),
+                  "ATTEST 0x%016llx %d %s 0x%016llx 0x%016llx 0x%016llx",
+                  static_cast<unsigned long long>(nonce),
+                  static_cast<int>(::getpid()),
+                  hash_hex,
+                  static_cast<unsigned long long>(combined_flags),
+                  static_cast<unsigned long long>(vm_mac),
+                  static_cast<unsigned long long>(kernel_mac));
+    client.send_line(req);
+    auto resp = client.recv_line();
+    if (!resp) {
+        std::cerr << "[ATTEST] Server closed connection during ATTEST.\n";
+        return false;
+    }
+    std::cout << "[SERVER] " << *resp << "\n";
+    if (resp->rfind("OK ATTESTED", 0) == 0) {
+        g_player_state.is_verified = 1;
+        return true;
+    }
+    g_player_state.is_verified = 0;
+    return false;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -190,7 +334,12 @@ int main(int argc, char** argv) {
     std::string host = "127.0.0.1";
     uint16_t port = 7777;
     std::string player = "agent0";
+    std::string daemon_sock = "/tmp/aegis-daemon.sock";
+    if (const char* env_sock = std::getenv("AEGIS_DAEMON_SOCK")) {
+        if (env_sock[0] != '\0') daemon_sock = env_sock;
+    }
     bool show_info_on_start = false;
+    bool auto_attest = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -200,8 +349,27 @@ int main(int argc, char** argv) {
             port = static_cast<uint16_t>(std::stoi(argv[++i]));
         } else if (arg == "--player" && i + 1 < argc) {
             player = argv[++i];
+        } else if (arg == "--daemon-sock" && i + 1 < argc) {
+            daemon_sock = argv[++i];
+        } else if (arg == "--attest") {
+            auto_attest = true;
         } else if (arg == "--info") {
             show_info_on_start = true;
+        } else if (arg == "--print-text-hash") {
+#ifdef AEGIS_ENABLE_RUNTIME_GUARD
+            uint8_t hash[32] = {0};
+            if (aegis_guard_get_text_hash(hash) != 0) {
+                std::cerr << "[client] Failed to compute .text SHA-256.\n";
+                return 1;
+            }
+            char hex[65] = {0};
+            aegis_guard_format_hash(hash, hex);
+            std::cout << hex << "\n";
+            return 0;
+#else
+            std::cerr << "[client] runtime-guard disabled in baseline build.\n";
+            return 1;
+#endif
         } else if (arg == "--guard-status") {
             bool ok = enforce_runtime_guard(true);
             if (ok) {
@@ -251,9 +419,10 @@ int main(int argc, char** argv) {
             }
         } else if (arg == "--help" || arg == "-h") {
             std::cout << "Usage: " << argv[0]
-                      << " [--host 127.0.0.1] [--port 7777] [--player name] [--info]\n"
+                      << " [--host 127.0.0.1] [--port 7777] [--player name] [--daemon-sock /tmp/aegis-daemon.sock] [--attest] [--info]\n"
                       << "       " << argv[0] << " --check-license <KEY>\n"
                       << "       " << argv[0] << " --guard-status\n"
+                      << "       " << argv[0] << " --print-text-hash\n"
                       << "       " << argv[0] << " --vm-token <HEX_NONCE>\n";
             return 0;
         }
@@ -276,6 +445,7 @@ int main(int argc, char** argv) {
         std::cout << "[SERVER] " << *banner << "\n";
     }
 
+    bool server_requires_attest = false;
     client.send_line("HELLO " + player);
     if (auto welcome = client.recv_line()) {
         std::cout << "[SERVER] " << *welcome << "\n";
@@ -284,10 +454,17 @@ int main(int argc, char** argv) {
         g_player_state.ammo       = parse_kv_int(*welcome, "AMMO", 10);
         g_player_state.score      = parse_kv_int(*welcome, "SCORE", 0);
         g_player_state.is_verified = parse_kv_int(*welcome, "VERIFIED", 1);
+        server_requires_attest = (parse_kv_int(*welcome, "ATTEST_REQUIRED", 0) == 1);
     }
 
     if (show_info_on_start) {
         print_debug_info();
+    }
+    if (auto_attest) {
+        perform_remote_attestation(client, daemon_sock);
+    } else if (server_requires_attest) {
+        std::cout << "[ATTEST] Server requires remote attestation. Register PID=" << ::getpid()
+                  << " and run 'attest' (or launch with --attest).\n";
     }
     print_local_state();
     std::cout << "Type 'help' for commands.\n";
@@ -319,6 +496,11 @@ int main(int argc, char** argv) {
             if (!enforce_runtime_guard(true)) {
                 return 42;
             }
+        } else if (cmd == "attest") {
+            if (!enforce_runtime_guard(false)) {
+                return 42;
+            }
+            perform_remote_attestation(client, daemon_sock);
         } else if (cmd == "token") {
             if (!enforce_runtime_guard(false)) {
                 return 42;
