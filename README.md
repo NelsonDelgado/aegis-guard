@@ -50,7 +50,7 @@ flowchart TD
 
 ## Roadmap
 
-The full eight-phase engineering plan is in [`docs/plan.md`](docs/plan.md).
+The full eight-phase Linux plan is in [`docs/plan.md`](docs/plan.md). Planned follow-on work (Windows KMDF driver port, Raylib/SDL2 2D/3D arena game, and live telemetry dashboard) is tracked separately in [`docs/part2-roadmap.md`](docs/part2-roadmap.md).
 
 - [x] Phase 0: Lima Ubuntu 24.04 lab VM with BPF LSM enabled, C++20/Rust target app, and baseline Red Team PoCs (`mem-reader`, `elf-patcher`)
 - [x] Phase 1: Userspace anti-tamper (`runtime-guard`: `.text` SHA-256, breakpoint scan, anti-debug, `LD_PRELOAD` and GOT checks) + `ld-preload-hook` PoC
@@ -67,7 +67,8 @@ The full eight-phase engineering plan is in [`docs/plan.md`](docs/plan.md).
 aegis-guard/
 ├── Makefile                  # Host VM orchestration (Lima) & guest Linux build/test targets
 ├── docs/
-│   ├── plan.md               # Full 8-phase architecture & implementation roadmap
+│   ├── plan.md               # Full 8-phase Linux architecture & implementation roadmap
+│   ├── part2-roadmap.md      # Post-Phase 7 roadmap (Windows driver, 2D/3D game, live dashboard)
 │   └── re-comparison.md      # Baseline vs. Phase 2 reverse-engineering metrics
 ├── lab/
 │   ├── lima.yaml             # Ubuntu 24.04 Linux VM definition (Apple Virtualization.framework / vz)
@@ -92,7 +93,8 @@ aegis-guard/
     ├── test_phase0.sh        # Automated Phase 0 baseline validation script
     ├── test_phase1.sh        # Automated Phase 1 runtime-guard validation script
     ├── test_phase2.sh        # Automated Phase 2 LLVM pass and Bytecode VM validation script
-    └── test_phase3.sh        # Automated Phase 3 Ring-0 eBPF LSM validation script
+    ├── test_phase3.sh        # Automated Phase 3 Ring-0 eBPF LSM validation script
+    └── demo_attacks.sh       # Side-by-side Red vs. Blue showcase (before vs. after defenses)
 ```
 
 ## Quick start (macOS host to Linux VM)
@@ -132,6 +134,7 @@ make test-phase0
 make test-phase1
 make test-phase2
 make test-phase3
+make demo
 ```
 
 To run the server and client interactively, open two VM terminals:

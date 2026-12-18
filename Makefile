@@ -50,7 +50,7 @@ DAEMON_BIN      := kernel-guard/daemon/target/debug/aegis-daemon
         build build-runtime-guard build-llvm-pass build-bytecode-vm \
         build-client-baseline build-client build-server build-redteam \
         build-ebpf build-daemon build-kernel-guard \
-        run-server run-client run-daemon test-phase0 test-phase1 test-phase2 test-phase3 clean
+        run-server run-client run-daemon demo test-phase0 test-phase1 test-phase2 test-phase3 clean
 
 help:
 	@echo "AegisGuard — Makefile targets:"
@@ -72,6 +72,7 @@ help:
 	@echo "    make test-phase1   Run Phase 1 validation (runtime-guard vs. elf-patcher, LD_PRELOAD, GDB)"
 	@echo "    make test-phase2   Run Phase 2 validation (LLVM CFF, String Encryption, Bytecode VM randomization)"
 	@echo "    make test-phase3   Run Phase 3 validation (Ring-0 eBPF LSM blocking mem-reader, gdb, process_vm_readv)"
+	@echo "    make demo          Run side-by-side Red vs. Blue showcase (before vs. after defenses with explanations)"
 	@echo "    make clean         Remove compiled binaries and build artifacts"
 
 # ---------------------------------------------------------------------------
@@ -223,6 +224,9 @@ test-phase2: build-runtime-guard build-llvm-pass build-bytecode-vm build-client-
 
 test-phase3: build
 	bash redteam-suite/test_phase3.sh
+
+demo: build
+	bash redteam-suite/demo_attacks.sh
 
 clean:
 	rm -f $(GUARD_OBJS) $(GUARD_LIB) $(GUARD_STAMP) \

@@ -1,0 +1,267 @@
+#!/usr/bin/env bash
+# AegisGuard Interactive Red vs. Blue Showcase (Phases 0-3, expanding in Phases 4-7)
+# Runs every attack first against the UNPROTECTED baseline binary (showing it succeed),
+# then against the PROTECTED AegisGuard stack (showing how and why it fails).
+#
+# Usage:
+#   make demo                                      # run all scenarios continuously
+#   bash redteam-suite/demo_attacks.sh --pause     # pause for Enter between scenarios
+set -euo pipefail
+
+PAUSE=0
+if [ "${1:-}" = "--pause" ]; then
+  PAUSE=1
+fi
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "${ROOT_DIR}"
+
+SERVER_BIN="./target-app/server/target/debug/aegis-server"
+BASELINE_BIN="./target-app/client/aegis-client-baseline"
+PROTECTED_BIN="./target-app/client/aegis-client"
+MEM_READER="./redteam-suite/mem-reader/mem-reader"
+ELF_PATCHER="./redteam-suite/elf-patcher/elf-patcher"
+HOOK_SO="./redteam-suite/ld-preload-hook/libhook.so"
+EBPF_OBJ="./kernel-guard/ebpf-lsm/target/bpfel-unknown-none/release/aegis-ebpf"
+DAEMON_BIN="./kernel-guard/daemon/target/debug/aegis-daemon"
+
+# ANSI colors (disabled automatically when output is not a TTY unless forced)
+if [ -t 1 ]; then
+  BOLD=$'\033[1m'
+  RED=$'\033[31m'
+  GREEN=$'\033[32m'
+  YELLOW=$'\033[33m'
+  CYAN=$'\033[36m'
+  DIM=$'\033[2m'
+  RESET=$'\033[0m'
+else
+  BOLD=""; RED=""; GREEN=""; YELLOW=""; CYAN=""; DIM=""; RESET=""
+fi
+
+TMP_DIR="$(mktemp -d /tmp/aegis-demo.XXXXXX)"
+chmod 755 "${TMP_DIR}"
+SERVER_PID=""
+DAEMON_PID=""
+ACTIVE_CLIENT_PID=""
+
+cleanup() {
+  if [ -n "${ACTIVE_CLIENT_PID}" ] && kill -0 "${ACTIVE_CLIENT_PID}" 2>/dev/null; then
+    kill "${ACTIVE_CLIENT_PID}" 2>/dev/null || true
+    wait "${ACTIVE_CLIENT_PID}" 2>/dev/null || true
+  fi
+  if [ -n "${DAEMON_PID}" ] && sudo kill -0 "${DAEMON_PID}" 2>/dev/null; then
+    sudo kill -TERM "${DAEMON_PID}" 2>/dev/null || true
+    wait "${DAEMON_PID}" 2>/dev/null || true
+  fi
+  if [ -n "${SERVER_PID}" ] && kill -0 "${SERVER_PID}" 2>/dev/null; then
+    kill "${SERVER_PID}" 2>/dev/null || true
+    wait "${SERVER_PID}" 2>/dev/null || true
+  fi
+  rm -rf "${TMP_DIR}"
+}
+trap cleanup EXIT
+
+maybe_pause() {
+  if [ "${PAUSE}" -eq 1 ]; then
+    printf "\n%sPress Enter to continue to the next scenario...%s" "${DIM}" "${RESET}"
+    read -r _
+  fi
+}
+
+banner() {
+  printf "\n%s========================================================================%s\n" "${CYAN}${BOLD}" "${RESET}"
+  printf "%s %s%s\n" "${CYAN}${BOLD}" "$1" "${RESET}"
+  printf "%s========================================================================%s\n" "${CYAN}${BOLD}" "${RESET}"
+}
+
+phase_before() {
+  printf "\n%s[BEFORE — UNPROTECTED BASELINE] Attack SUCCEEDS:%s\n" "${RED}${BOLD}" "${RESET}"
+}
+
+phase_after() {
+  printf "\n%s[AFTER  — AEGISGUARD ACTIVE]    Attack BLOCKED / DEFEATED:%s\n" "${GREEN}${BOLD}" "${RESET}"
+}
+
+explain() {
+  printf "\n%s[WHY]%s %s\n" "${YELLOW}${BOLD}" "${RESET}" "$1"
+}
+
+# Start authoritative Rust server once for all scenarios
+PORT=17790
+AEGIS_BIND="127.0.0.1:${PORT}" "${SERVER_BIN}" > "${TMP_DIR}/server.log" 2>&1 &
+SERVER_PID=$!
+for _ in $(seq 1 30); do
+  if grep -q "listening on" "${TMP_DIR}/server.log" 2>/dev/null; then
+    break
+  fi
+  sleep 0.1
+done
+
+printf "%s\n" "${BOLD}AegisGuard — Red vs. Blue Side-by-Side Attack & Defense Showcase${RESET}"
+printf "Kernel: %s | Active LSMs: %s\n" "$(uname -r)" "$(cat /sys/kernel/security/lsm)"
+
+# ============================================================================
+# SCENARIO 1: Static ELF .text Patching
+# ============================================================================
+banner "SCENARIO 1/5 — Static ELF .text Patching (verify_license_key bypass)"
+
+phase_before
+"${ELF_PATCHER}" "${BASELINE_BIN}" "${TMP_DIR}/baseline.patched" verify_license_key | sed 's/^/  /'
+printf "  Running patched baseline with WRONG-KEY:\n"
+"${TMP_DIR}/baseline.patched" --check-license WRONG-KEY | sed 's/^/  /'
+
+phase_after
+"${ELF_PATCHER}" "${PROTECTED_BIN}" "${TMP_DIR}/protected.patched" verify_license_key | sed 's/^/  /'
+printf "  Running patched protected client with WRONG-KEY:\n"
+set +e
+OUT="$("${TMP_DIR}/protected.patched" --check-license WRONG-KEY 2>&1)"
+RC=$?
+set -e
+printf "%s\n" "${OUT}" | sed 's/^/  /'
+printf "  Exit code: %d\n" "${RC}"
+
+explain "Without integrity checks, replacing 6 bytes of verify_license_key() with 'mov eax, 1; ret' makes any key pass. With Phase 1 runtime-guard, aegis-stamp seals the expected .text SHA-256 into .rodata; at startup the binary locates its own PIE .text via dl_iterate_phdr, detects the hash mismatch (TEXT_HASH), and exits 42 before running the patched check."
+maybe_pause
+
+# ============================================================================
+# SCENARIO 2: LD_PRELOAD / GOT-PLT Hooking (Normal + Stealth Env-Wipe)
+# ============================================================================
+banner "SCENARIO 2/5 — LD_PRELOAD & libc GOT/PLT Hooking (Stealth Mode)"
+
+phase_before
+printf "  Running baseline with LD_PRELOAD=libhook.so (intercepts libc send()):\n"
+BASE_HOOK="$(printf "ping\nquit\n" | LD_PRELOAD="${HOOK_SO}" "${BASELINE_BIN}" --host 127.0.0.1 --port "${PORT}" --player demo_hook 2>&1)"
+printf "%s\n" "${BASE_HOOK}" | grep "ld-preload-hook" | head -n 3 | sed 's/^/  /'
+
+phase_after
+printf "  Running protected client with STEALTH LD_PRELOAD (clears LD_PRELOAD env var before main()):\n"
+set +e
+PROT_HOOK="$(AEGIS_HOOK_UNSET_ENV=1 LD_PRELOAD="${HOOK_SO}" "${PROTECTED_BIN}" --guard-status 2>&1)"
+RC=$?
+set -e
+printf "%s\n" "${PROT_HOOK}" | sed 's/^/  /'
+printf "  Exit code: %d\n" "${RC}"
+
+explain "Even when the attacker wipes the LD_PRELOAD environment variable inside a constructor before main(), runtime-guard walks every loaded ELF object via dl_iterate_phdr (flagging libraries outside /lib and /usr/lib) and resolves send/recv/strcmp via dlsym + dladdr to prove send() lives in libhook.so instead of libc.so (LD_PRELOAD|SYMBOL_HOOK, exit 42)."
+maybe_pause
+
+# ============================================================================
+# SCENARIO 3: Static Reverse Engineering (Strings & CFG Obfuscation + Bytecode VM)
+# ============================================================================
+banner "SCENARIO 3/5 — Static Reverse Engineering (Strings, CFG & Virtualization)"
+
+phase_before
+printf "  Searching baseline .rodata for secret strings:\n"
+for s in "AEGIS-PRO-2026" "AEGIS-PROTECTED-SESSION-V2" "AEGIS-VIP-VAULT-VERIFIED"; do
+  HITS="$(strings "${BASELINE_BIN}" | grep -c "${s}" || true)"
+  printf "    %-28s -> %s plaintext hit(s) in .rodata\n" "'${s}'" "${HITS}"
+done
+B_SHOOT="$(objdump -d --disassemble=can_shoot "${BASELINE_BIN}" | grep -cE '^[[:space:]]+[0-9a-f]+:')"
+printf "  Baseline can_shoot() size: %s instructions (clean linear if/else)\n" "${B_SHOOT}"
+
+phase_after
+printf "  Searching Phase 2 protected binary for the same secret strings:\n"
+for s in "AEGIS-PRO-2026" "AEGIS-PROTECTED-SESSION-V2" "AEGIS-VIP-VAULT-VERIFIED"; do
+  HITS="$(strings "${PROTECTED_BIN}" | grep -c "${s}" || true)"
+  printf "    %-28s -> %s plaintext hit(s)\n" "'${s}'" "${HITS}"
+done
+P_SHOOT="$(objdump -d --disassemble=can_shoot "${PROTECTED_BIN}" | grep -cE '^[[:space:]]+[0-9a-f]+:')"
+P_VM="$(objdump -d --disassemble=aegis_vm_exec "${PROTECTED_BIN}" | grep -cE '^[[:space:]]+[0-9a-f]+:')"
+printf "  Protected can_shoot() size: %s instructions (LLVM CFF + opaque predicates)\n" "${P_SHOOT}"
+printf "  Embedded Bytecode VM aegis_vm_exec(): %s instructions (18 randomized opcodes)\n" "${P_VM}"
+
+explain "Phase 2's LLVM 18 pass encrypts string literals with a per-build rolling key (decrypted onto stack buffers only at runtime) and flattens annotated functions into randomized 32-bit switch dispatchers guarded by volatile-backed opaque predicates. The license key check itself never appears in native C++ code: it runs as hashed 128-bit checks inside masked bytecode on our 18-opcode VM."
+maybe_pause
+
+# ============================================================================
+# SCENARIO 4: External Memory Read/Write (/proc/<pid>/mem + process_vm_readv)
+# ============================================================================
+banner "SCENARIO 4/5 — External Memory Tampering (/proc/pid/mem & process_vm_readv)"
+
+phase_before
+FIFO1="${TMP_DIR}/c1.in"
+mkfifo "${FIFO1}"
+"${BASELINE_BIN}" --host 127.0.0.1 --port "${PORT}" --player unprotected_victim < "${FIFO1}" > "${TMP_DIR}/c1.log" 2>&1 &
+ACTIVE_CLIENT_PID=$!
+exec 3>"${FIFO1}"
+for _ in $(seq 1 30); do grep -q "\[LOCAL\]" "${TMP_DIR}/c1.log" 2>/dev/null && break; sleep 0.1; done
+
+"${MEM_READER}" "${ACTIVE_CLIENT_PID}" --set-hp 9999 --set-score 133700 | grep -E "Found|player_hp|score|overwritten" | sed 's/^/  /'
+printf "local\nquit\n" >&3
+exec 3>&-
+wait "${ACTIVE_CLIENT_PID}" || true
+ACTIVE_CLIENT_PID=""
+printf "  Victim client saw live memory change:\n"
+grep "\[LOCAL\]" "${TMP_DIR}/c1.log" | sed 's/^/    /'
+
+phase_after
+FIFO2="${TMP_DIR}/c2.in"
+mkfifo "${FIFO2}"
+"${PROTECTED_BIN}" --host 127.0.0.1 --port "${PORT}" --player protected_hero --info < "${FIFO2}" > "${TMP_DIR}/c2.log" 2>&1 &
+ACTIVE_CLIENT_PID=$!
+exec 4>"${FIFO2}"
+for _ in $(seq 1 30); do grep -q "\[LOCAL\]" "${TMP_DIR}/c2.log" 2>/dev/null && break; sleep 0.1; done
+
+SOCK="${TMP_DIR}/daemon.sock"
+sudo "${DAEMON_BIN}" --ebpf "${EBPF_OBJ}" --socket "${SOCK}" --protect-pid "${ACTIVE_CLIENT_PID}" > "${TMP_DIR}/daemon.log" 2>&1 &
+DAEMON_PID=$!
+for _ in $(seq 1 50); do grep -q "READY — Ring-0 eBPF LSM protection active" "${TMP_DIR}/daemon.log" 2>/dev/null && break; sleep 0.1; done
+
+printf "  Running mem-reader against Ring-0 protected PID=%d:\n" "${ACTIVE_CLIENT_PID}"
+set +e
+"${MEM_READER}" "${ACTIVE_CLIENT_PID}" --set-hp 9999 --set-score 133700 2>&1 | sed 's/^/  /'
+python3 -c "import os; os.open('/proc/${ACTIVE_CLIENT_PID}/mem', os.O_RDONLY)" 2>&1 | tail -n 1 | sed 's/^/  Direct \/proc\/pid\/mem: /'
+set -e
+
+sleep 0.2
+printf "  Live Ring-0 alerts received by aegis-daemon (BPF RingBuf):\n"
+grep "\[ALERT\]" "${TMP_DIR}/daemon.log" | sed 's/^/    /'
+
+explain "Userspace defenses alone cannot stop another process from opening /proc/<pid>/mem. With Phase 3 eBPF LSM active, the Linux kernel runs our Rust/Aya lsm/file_open and lsm/ptrace_access_check hooks in Ring 0, returning -EPERM before memory is read and streaming attacker PID/UID/comm over BPF_MAP_TYPE_RINGBUF."
+maybe_pause
+
+# ============================================================================
+# SCENARIO 5: Live GDB Attach + Software Breakpoint (0xCC) + SIGSTOP Freeze
+# ============================================================================
+banner "SCENARIO 5/5 — GDB Debugging, 0xCC Breakpoints & External SIGSTOP"
+
+phase_before
+printf "  Launching unprotected baseline under GDB with 'break verify_license_key':\n"
+GDB_BASE="$(gdb -nx -q -batch -ex "break verify_license_key" -ex "run --check-license WRONG-KEY" -ex "continue" "${BASELINE_BIN}" 2>&1)"
+printf "%s\n" "${GDB_BASE}" | grep -E "Breakpoint 1|hit Breakpoint|LICENSE_DENIED" | head -n 4 | sed 's/^/  /'
+
+phase_after
+printf "  5a) Attempting live 'gdb -p %d' attach against Ring-0 protected process:\n" "${ACTIVE_CLIENT_PID}"
+set +e
+GDB_ATTACH="$(gdb -nx -q -batch -p "${ACTIVE_CLIENT_PID}" -ex "quit" 2>&1)"
+set -e
+printf "%s\n" "${GDB_ATTACH}" | grep -iE "Could not attach|ptrace" | head -n 2 | sed 's/^/  /'
+
+printf "  5b) Attempting external 'kill -STOP %d':\n" "${ACTIVE_CLIENT_PID}"
+set +e
+/bin/kill -STOP "${ACTIVE_CLIENT_PID}" 2>&1 | sed 's/^/  /'
+set -e
+
+printf "  5c) Launching protected binary under GDB with 'break verify_license_key' (0xCC):\n"
+set +e
+GDB_BP="$(gdb -nx -q -batch -ex "break verify_license_key" -ex "run --check-license AEGIS-PRO-2026" "${PROTECTED_BIN}" 2>&1)"
+set -e
+printf "%s\n" "${GDB_BP}" | grep "AEGIS-GUARD" | sed 's/^/  /'
+
+sleep 0.2
+printf "  Latest Ring-0 alerts in aegis-daemon:\n"
+grep "\[ALERT\]" "${TMP_DIR}/daemon.log" | tail -n 2 | sed 's/^/    /'
+
+printf "local\nquit\n" >&4
+exec 4>&-
+wait "${ACTIVE_CLIENT_PID}" || true
+ACTIVE_CLIENT_PID=""
+printf "  Protected client exited cleanly with untouched state:\n"
+grep "\[LOCAL\]" "${TMP_DIR}/c2.log" | tail -n 1 | sed 's/^/    /'
+
+explain "Live GDB attach and external SIGSTOP are blocked in Ring 0 by lsm/ptrace_access_check and lsm/task_kill (-EPERM). Even if an attacker starts the binary directly under GDB before PID registration, Ring-3 runtime-guard detects TracerPid != 0, the injected 0xCC trap byte count delta, and the resulting .text SHA-256 mismatch (exit 42)."
+
+printf "\n%s========================================================================%s\n" "${GREEN}${BOLD}" "${RESET}"
+printf "%s Demo complete (Phases 0-3). Upcoming Phases 4-7 will add LKM VMA%s\n" "${GREEN}${BOLD}" "${RESET}"
+printf "%s shellcode detection, remote attestation, advanced bypasses, and QEMU DMA.%s\n" "${GREEN}${BOLD}" "${RESET}"
+printf "%s========================================================================%s\n" "${GREEN}${BOLD}" "${RESET}"
