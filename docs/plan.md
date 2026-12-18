@@ -101,6 +101,9 @@ aegis-guard/
 
 ## 4. Full 8-phase roadmap
 
+> [!NOTE]
+> Showcase requirement: Every phase and attack scenario from Phase 0 through Phase 7 must be added to `redteam-suite/demo_attacks.sh` (`make demo` / `--pause`) with a live `[BEFORE]` run showing the attack succeeding, an `[AFTER]` run showing the defense blocking or detecting it, and a `[WHY]` explanation of the underlying mechanism.
+
 ### Phase 0 (Done): Linux lab (Lima) and unprotected target application
 
 Goal: Provision an isolated Ubuntu 24.04 VM with BPF LSM active and build a clean baseline client-server app to attack and defend.

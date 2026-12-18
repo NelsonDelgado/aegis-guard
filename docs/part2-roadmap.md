@@ -9,6 +9,7 @@ This document captures the planned next stage after completing Phases 0 through 
 1. Port the Ring-0 defense stack from Linux (eBPF LSM + LKM) to Windows x64 (`PE` binaries and a KMDF `.sys` kernel driver) for direct architectural comparison.
 2. Replace the terminal client with a lightweight graphical 2D/3D arena game so rendering-hook, overlay, input-injection, and server-side Fog of War defenses can be tested realistically.
 3. Build a real-time web telemetry dashboard and reproducible demonstration package suitable for security engineering portfolios and technical write-ups.
+4. Maintain the side-by-side before/after attack demonstration pattern (`[BEFORE]` attack succeeding, `[AFTER]` defense blocking or detecting it, and `[WHY]` technical explanation) for every new graphical and Windows kernel scenario.
 
 ## Planned milestones
 
