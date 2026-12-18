@@ -69,7 +69,8 @@ aegis-guard/
 ├── docs/
 │   ├── plan.md               # Full 8-phase Linux architecture & implementation roadmap
 │   ├── part2-roadmap.md      # Post-Phase 7 roadmap (Windows driver, 2D/3D game, live dashboard)
-│   └── re-comparison.md      # Baseline vs. Phase 2 reverse-engineering metrics
+│   ├── re-comparison.md      # Baseline vs. Phase 2 reverse-engineering metrics
+│   └── relatorio_aegisguard.md # Living academic-style report in European Portuguese (updated every phase)
 ├── lab/
 │   ├── lima.yaml             # Ubuntu 24.04 Linux VM definition (Apple Virtualization.framework / vz)
 │   ├── qemu/                 # Dedicated QEMU lab scripts (Phases 4 & 7)

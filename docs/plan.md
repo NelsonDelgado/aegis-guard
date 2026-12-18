@@ -82,7 +82,9 @@ aegis-guard/
 │   └── hw-hv-sim/                   # Phase 7: QEMU physical-RAM DMA reader & hypervisor timing lab
 └── docs/
     ├── plan.md                      # This roadmap
+    ├── part2-roadmap.md             # Post-Phase 7 roadmap (Windows driver, 2D/3D game, dashboard)
     ├── re-comparison.md             # Baseline vs. protected reverse-engineering comparison
+    ├── relatorio_aegisguard.md      # Living academic-style report in European Portuguese (updated every phase)
     └── threat-model.md              # Full Red vs. Blue matrix, mitigations, and remaining threat boundaries
 ```
 
@@ -102,7 +104,7 @@ aegis-guard/
 ## 4. Full 8-phase roadmap
 
 > [!NOTE]
-> Showcase requirement: Every phase and attack scenario from Phase 0 through Phase 7 must be added to `redteam-suite/demo_attacks.sh` (`make demo` / `--pause`) with a live `[BEFORE]` run showing the attack succeeding, an `[AFTER]` run showing the defense blocking or detecting it, and a `[WHY]` explanation of the underlying mechanism.
+> Showcase and report requirements: Every phase and attack scenario from Phase 0 through Phase 7 must be added to `redteam-suite/demo_attacks.sh` (`make demo` / `--pause`) with a live `[BEFORE]` run showing the attack succeeding, an `[AFTER]` run showing the defense blocking or detecting it, and a `[WHY]` explanation of the underlying mechanism. After each completed phase, update the living Portuguese academic report in `docs/relatorio_aegisguard.md` with both accessible plain-language explanations and full technical results.
 
 ### Phase 0 (Done): Linux lab (Lima) and unprotected target application
 
