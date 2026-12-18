@@ -50,7 +50,7 @@ DAEMON_BIN      := kernel-guard/daemon/target/debug/aegis-daemon
         build build-runtime-guard build-llvm-pass build-bytecode-vm \
         build-client-baseline build-client build-server build-redteam \
         build-ebpf build-daemon build-kernel-guard \
-        run-server run-client run-daemon demo test-phase0 test-phase1 test-phase2 test-phase3 clean
+        run-server run-client run-daemon demo report-pdf test-phase0 test-phase1 test-phase2 test-phase3 clean
 
 help:
 	@echo "AegisGuard — Makefile targets:"
@@ -73,6 +73,7 @@ help:
 	@echo "    make test-phase2   Run Phase 2 validation (LLVM CFF, String Encryption, Bytecode VM randomization)"
 	@echo "    make test-phase3   Run Phase 3 validation (Ring-0 eBPF LSM blocking mem-reader, gdb, process_vm_readv)"
 	@echo "    make demo          Run side-by-side Red vs. Blue showcase (before vs. after defenses with explanations)"
+	@echo "    make report-pdf    Export docs/relatorio_aegisguard.md to academic A4 PDF (docs/relatorio_aegisguard.pdf)"
 	@echo "    make clean         Remove compiled binaries and build artifacts"
 
 # ---------------------------------------------------------------------------
@@ -227,6 +228,13 @@ test-phase3: build
 
 demo: build
 	bash redteam-suite/demo_attacks.sh
+
+report-pdf:
+ifeq ($(UNAME_S),Darwin)
+	$(LIMACTL) shell --workdir "$(VM_WORKSPACE)" "$(VM_NAME)" -- make report-pdf
+else
+	$(PYTHON) docs/scripts/export_pdf.py --input docs/relatorio_aegisguard.md --output docs/relatorio_aegisguard.pdf
+endif
 
 clean:
 	rm -f $(GUARD_OBJS) $(GUARD_LIB) $(GUARD_STAMP) \

@@ -35,6 +35,9 @@ setup_system() {
     python3 \
     python3-pip \
     python3-venv \
+    python3-markdown \
+    weasyprint \
+    fonts-liberation \
     clang \
     llvm \
     llvm-dev \
