@@ -69,8 +69,10 @@ int main(int argc, char **argv) {
     fclose(fin);
 
     Elf64_Ehdr *ehdr = (Elf64_Ehdr *)data;
-    if (memcmp(ehdr->e_ident, ELFMAG, SELFMAG) != 0 || ehdr->e_ident[EI_CLASS] != ELFCLASS64) {
-        fprintf(stderr, "[elf-patcher] Not a valid 64-bit ELF binary.\n");
+    if (memcmp(ehdr->e_ident, ELFMAG, SELFMAG) != 0 ||
+        ehdr->e_ident[EI_CLASS] != ELFCLASS64 ||
+        ehdr->e_ident[EI_DATA] != ELFDATA2LSB) {
+        fprintf(stderr, "[elf-patcher] Not a valid 64-bit little-endian ELF binary.\n");
         free(data);
         return 1;
     }
@@ -101,8 +103,13 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    if (ehdr->e_shoff == 0 || ehdr->e_shnum == 0) {
-        fprintf(stderr, "[elf-patcher] Binary has no section headers.\n");
+    uint64_t ufsize = (uint64_t)fsize;
+    if (ehdr->e_shoff == 0 ||
+        ehdr->e_shnum == 0 ||
+        ehdr->e_shentsize != sizeof(Elf64_Shdr) ||
+        ehdr->e_shoff > ufsize ||
+        (uint64_t)ehdr->e_shnum * sizeof(Elf64_Shdr) > ufsize - ehdr->e_shoff) {
+        fprintf(stderr, "[elf-patcher] Binary has invalid or out-of-bounds section headers.\n");
         free(data);
         return 1;
     }
@@ -117,20 +124,34 @@ int main(int argc, char **argv) {
             break;
         }
     }
-    if (!symtab_hdr) {
-        fprintf(stderr, "[elf-patcher] No SHT_SYMTAB found (binary may be stripped).\n");
+    if (!symtab_hdr || symtab_hdr->sh_link >= ehdr->e_shnum) {
+        fprintf(stderr, "[elf-patcher] No valid SHT_SYMTAB found (binary may be stripped).\n");
         free(data);
         return 1;
     }
 
     Elf64_Shdr *strtab_hdr = &shdrs[symtab_hdr->sh_link];
+    if (symtab_hdr->sh_offset > ufsize || symtab_hdr->sh_size > ufsize - symtab_hdr->sh_offset ||
+        strtab_hdr->sh_offset > ufsize || strtab_hdr->sh_size > ufsize - strtab_hdr->sh_offset) {
+        fprintf(stderr, "[elf-patcher] Symbol/string table out of bounds.\n");
+        free(data);
+        return 1;
+    }
+
     const char *strtab     = (const char *)(data + strtab_hdr->sh_offset);
     Elf64_Sym *syms        = (Elf64_Sym *)(data + symtab_hdr->sh_offset);
     size_t sym_count       = symtab_hdr->sh_size / sizeof(Elf64_Sym);
 
     Elf64_Sym *target_sym = NULL;
     for (size_t i = 0; i < sym_count; ++i) {
+        if (syms[i].st_name >= strtab_hdr->sh_size) {
+            continue;
+        }
         const char *name = strtab + syms[i].st_name;
+        size_t max_name = (size_t)(strtab_hdr->sh_size - syms[i].st_name);
+        if (memchr(name, '\0', max_name) == NULL) {
+            continue;
+        }
         if (strcmp(name, sym_name) == 0) {
             target_sym = &syms[i];
             break;
@@ -144,10 +165,21 @@ int main(int argc, char **argv) {
     }
 
     Elf64_Shdr *target_sec = &shdrs[target_sym->st_shndx];
-    uint64_t file_offset   = target_sec->sh_offset + (target_sym->st_value - target_sec->sh_addr);
+    if (target_sym->st_value < target_sec->sh_addr) {
+        fprintf(stderr, "[elf-patcher] Symbol address precedes section base.\n");
+        free(data);
+        return 1;
+    }
+    uint64_t rel_off = target_sym->st_value - target_sec->sh_addr;
+    if (target_sec->sh_offset > ufsize || rel_off > ufsize - target_sec->sh_offset) {
+        fprintf(stderr, "[elf-patcher] Computed file offset is out of bounds.\n");
+        free(data);
+        return 1;
+    }
+    uint64_t file_offset = target_sec->sh_offset + rel_off;
 
-    if (file_offset + patch_len > (uint64_t)fsize) {
-        fprintf(stderr, "[elf-patcher] Computed file offset 0x%" PRIx64 " is out of bounds.\n", file_offset);
+    if (patch_len > ufsize - file_offset || (target_sym->st_size != 0 && target_sym->st_size < patch_len)) {
+        fprintf(stderr, "[elf-patcher] Target symbol/offset too small for %zu-byte patch.\n", patch_len);
         free(data);
         return 1;
     }

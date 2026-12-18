@@ -50,7 +50,24 @@ DAEMON_PID=""
 ACTIVE_CLIENT_PID=""
 HARNESS_PID=""
 LOADED_LKM=0
+PRELOADED_LKM=0
+if lsmod | grep -q '^aegis_lkm '; then
+  PRELOADED_LKM=1
+fi
 TMP_UNTRUSTED_LIB="/tmp/libaegis_demo_untrusted_$$.so"
+
+wait_for_log() {
+  local pattern="$1" file="$2" retries="${3:-30}" label="${4:-process}"
+  for _ in $(seq 1 "${retries}"); do
+    if grep -q "${pattern}" "${file}" 2>/dev/null; then
+      return 0
+    fi
+    sleep 0.1
+  done
+  echo "[demo] ERROR: Timed out waiting for ${label}:" >&2
+  cat "${file}" 2>/dev/null >&2 || true
+  exit 1
+}
 
 cleanup() {
   for p in "${HARNESS_PID}" "${ACTIVE_CLIENT_PID}" "${STRICT_SERVER_PID}"; do
@@ -67,13 +84,20 @@ cleanup() {
     kill "${SERVER_PID}" 2>/dev/null || true
     wait "${SERVER_PID}" 2>/dev/null || true
   fi
-  if [ "${LOADED_LKM}" -eq 1 ] && lsmod | grep -q '^aegis_lkm '; then
+  if [ "${PRELOADED_LKM}" -eq 1 ] && ! lsmod | grep -q '^aegis_lkm '; then
+    sudo insmod "${LKM_KO}" || true
+  elif [ "${LOADED_LKM}" -eq 1 ] && lsmod | grep -q '^aegis_lkm '; then
     sudo rmmod aegis_lkm || true
   fi
   rm -f "${TMP_UNTRUSTED_LIB}"
   rm -rf "${TMP_DIR}"
 }
 trap cleanup EXIT
+
+if ! grep -qw bpf /sys/kernel/security/lsm; then
+  echo "[demo] ERROR: 'bpf' is not active in /sys/kernel/security/lsm ($(cat /sys/kernel/security/lsm))." >&2
+  exit 1
+fi
 
 maybe_pause() {
   if [ "${PAUSE}" -eq 1 ]; then
@@ -104,12 +128,7 @@ explain() {
 PORT=17790
 AEGIS_BIND="127.0.0.1:${PORT}" "${SERVER_BIN}" > "${TMP_DIR}/server.log" 2>&1 &
 SERVER_PID=$!
-for _ in $(seq 1 30); do
-  if grep -q "listening on" "${TMP_DIR}/server.log" 2>/dev/null; then
-    break
-  fi
-  sleep 0.1
-done
+wait_for_log "listening on" "${TMP_DIR}/server.log" 30 "aegis-server"
 
 printf "%s\n" "${BOLD}AegisGuard — Red vs. Blue Side-by-Side Attack & Defense Showcase${RESET}"
 printf "Kernel: %s | Active LSMs: %s\n" "$(uname -r)" "$(cat /sys/kernel/security/lsm)"
@@ -198,7 +217,7 @@ mkfifo "${FIFO1}"
 "${BASELINE_BIN}" --host 127.0.0.1 --port "${PORT}" --player unprotected_victim < "${FIFO1}" > "${TMP_DIR}/c1.log" 2>&1 &
 ACTIVE_CLIENT_PID=$!
 exec 3>"${FIFO1}"
-for _ in $(seq 1 30); do grep -q "\[LOCAL\]" "${TMP_DIR}/c1.log" 2>/dev/null && break; sleep 0.1; done
+wait_for_log "\[LOCAL\]" "${TMP_DIR}/c1.log" 30 "baseline client"
 
 "${MEM_READER}" "${ACTIVE_CLIENT_PID}" --set-hp 9999 --set-score 133700 | grep -E "Found|player_hp|score|overwritten" | sed 's/^/  /'
 printf "local\nquit\n" >&3
@@ -214,12 +233,12 @@ mkfifo "${FIFO2}"
 "${PROTECTED_BIN}" --host 127.0.0.1 --port "${PORT}" --player protected_hero --info < "${FIFO2}" > "${TMP_DIR}/c2.log" 2>&1 &
 ACTIVE_CLIENT_PID=$!
 exec 4>"${FIFO2}"
-for _ in $(seq 1 30); do grep -q "\[LOCAL\]" "${TMP_DIR}/c2.log" 2>/dev/null && break; sleep 0.1; done
+wait_for_log "\[LOCAL\]" "${TMP_DIR}/c2.log" 30 "protected client"
 
 SOCK="${TMP_DIR}/daemon.sock"
-sudo "${DAEMON_BIN}" --ebpf "${EBPF_OBJ}" --socket "${SOCK}" --protect-pid "${ACTIVE_CLIENT_PID}" > "${TMP_DIR}/daemon.log" 2>&1 &
+sudo "${DAEMON_BIN}" --ebpf "${EBPF_OBJ}" --socket "${SOCK}" --protect-pid "${ACTIVE_CLIENT_PID}" </dev/null > "${TMP_DIR}/daemon.log" 2>&1 &
 DAEMON_PID=$!
-for _ in $(seq 1 50); do grep -q "READY — Ring-0 eBPF LSM protection active" "${TMP_DIR}/daemon.log" 2>/dev/null && break; sleep 0.1; done
+wait_for_log "READY — Ring-0 eBPF LSM protection active" "${TMP_DIR}/daemon.log" 50 "aegis-daemon"
 
 printf "  Running mem-reader against Ring-0 protected PID=%d:\n" "${ACTIVE_CLIENT_PID}"
 set +e
@@ -253,7 +272,7 @@ printf "%s\n" "${GDB_ATTACH}" | grep -iE "Could not attach|ptrace" | head -n 2 |
 
 printf "  5b) Attempting external 'kill -STOP %d':\n" "${ACTIVE_CLIENT_PID}"
 set +e
-/bin/kill -STOP "${ACTIVE_CLIENT_PID}" 2>&1 | sed 's/^/  /'
+env kill -STOP "${ACTIVE_CLIENT_PID}" 2>&1 | sed 's/^/  /'
 set -e
 
 printf "  5c) Launching protected binary under GDB with 'break verify_license_key' (0xCC):\n"
@@ -299,7 +318,8 @@ import socket, sys
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.connect(sys.argv[1])
 s.sendall((sys.argv[2] + "\n").encode())
-print(s.recv(8192).decode().strip())
+f = s.makefile("r", encoding="utf-8")
+print(f.readline().strip())
 s.close()
 ' "${SOCK}" "$1"
 }
@@ -307,7 +327,7 @@ s.close()
 printf "  6a) Scanning RWX anonymous executable mapping via /dev/aegis (Maple Tree walk):\n"
 "${HARNESS_BIN}" --mode rwx --hold-sec 15 > "${TMP_DIR}/h_rwx.log" 2>&1 &
 HARNESS_PID=$!
-for _ in $(seq 1 30); do grep -q "^READY " "${TMP_DIR}/h_rwx.log" 2>/dev/null && break; sleep 0.1; done
+wait_for_log "^READY " "${TMP_DIR}/h_rwx.log" 30 "rwx harness"
 query_daemon "VMA_SCAN ${HARNESS_PID}" | sed 's/^/    /'
 kill "${HARNESS_PID}" 2>/dev/null || true
 wait "${HARNESS_PID}" || true
@@ -316,7 +336,7 @@ HARNESS_PID=""
 printf "  6b) Scanning W^X staged anonymous executable mapping (rwx=0, anon_exec=1):\n"
 "${HARNESS_BIN}" --mode wx --hold-sec 15 > "${TMP_DIR}/h_wx.log" 2>&1 &
 HARNESS_PID=$!
-for _ in $(seq 1 30); do grep -q "^READY " "${TMP_DIR}/h_wx.log" 2>/dev/null && break; sleep 0.1; done
+wait_for_log "^READY " "${TMP_DIR}/h_wx.log" 30 "wx harness"
 query_daemon "VMA_SCAN ${HARNESS_PID}" | sed 's/^/    /'
 kill "${HARNESS_PID}" 2>/dev/null || true
 wait "${HARNESS_PID}" || true
@@ -326,7 +346,7 @@ printf "  6c) Scanning shared library loaded from untrusted /tmp/ path:\n"
 cp "${DUMMY_SO}" "${TMP_UNTRUSTED_LIB}"
 "${HARNESS_BIN}" --mode untrusted-lib --lib "${TMP_UNTRUSTED_LIB}" --hold-sec 15 > "${TMP_DIR}/h_lib.log" 2>&1 &
 HARNESS_PID=$!
-for _ in $(seq 1 30); do grep -q "^READY " "${TMP_DIR}/h_lib.log" 2>/dev/null && break; sleep 0.1; done
+wait_for_log "^READY " "${TMP_DIR}/h_lib.log" 30 "untrusted-lib harness"
 query_daemon "VMA_SCAN ${HARNESS_PID}" | sed 's/^/    /'
 kill "${HARNESS_PID}" 2>/dev/null || true
 wait "${HARNESS_PID}" || true
@@ -355,7 +375,7 @@ AEGIS_REQUIRE_ATTESTATION=1 \
 AEGIS_ALLOWED_TEXT_HASHES="${OFFICIAL_HASH}" \
   "${SERVER_BIN}" > "${TMP_DIR}/strict_server.log" 2>&1 &
 STRICT_SERVER_PID=$!
-for _ in $(seq 1 30); do grep -q "listening on" "${TMP_DIR}/strict_server.log" 2>/dev/null && break; sleep 0.1; done
+wait_for_log "listening on" "${TMP_DIR}/strict_server.log" 30 "strict aegis-server"
 
 printf "  7a) Re-stamped tampered client attempts Phase 5 ATTEST:\n"
 FIFO_R="${TMP_DIR}/cr.in"
@@ -363,7 +383,7 @@ mkfifo "${FIFO_R}"
 "${RESTAMPED_BIN}" --host 127.0.0.1 --port "${STRICT_PORT}" --player cheater --daemon-sock "${SOCK}" < "${FIFO_R}" > "${TMP_DIR}/cr.log" 2>&1 &
 ACTIVE_CLIENT_PID=$!
 exec 5>"${FIFO_R}"
-for _ in $(seq 1 30); do grep -q "\[LOCAL\]" "${TMP_DIR}/cr.log" 2>/dev/null && break; sleep 0.1; done
+wait_for_log "\[LOCAL\]" "${TMP_DIR}/cr.log" 30 "restamped client"
 query_daemon "PROTECT ${ACTIVE_CLIENT_PID}" >/dev/null
 printf "attest\nreload\nquit\n" >&5
 exec 5>&-
@@ -377,7 +397,7 @@ mkfifo "${FIFO_OK}"
 "${PROTECTED_BIN}" --host 127.0.0.1 --port "${STRICT_PORT}" --player legit_hero --daemon-sock "${SOCK}" < "${FIFO_OK}" > "${TMP_DIR}/cok.log" 2>&1 &
 ACTIVE_CLIENT_PID=$!
 exec 6>"${FIFO_OK}"
-for _ in $(seq 1 30); do grep -q "\[LOCAL\]" "${TMP_DIR}/cok.log" 2>/dev/null && break; sleep 0.1; done
+wait_for_log "\[LOCAL\]" "${TMP_DIR}/cok.log" 30 "legit client"
 query_daemon "PROTECT ${ACTIVE_CLIENT_PID}" >/dev/null
 printf "attest\nshoot\n" >&6
 sleep 0.3

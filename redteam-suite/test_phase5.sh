@@ -49,13 +49,27 @@ cleanup() {
 }
 trap cleanup EXIT
 
+wait_for_log() {
+  local pattern="$1" file="$2" retries="${3:-30}" label="${4:-process}"
+  for _ in $(seq 1 "${retries}"); do
+    if grep -q "${pattern}" "${file}" 2>/dev/null; then
+      return 0
+    fi
+    sleep 0.1
+  done
+  echo "[FAIL] Timed out waiting for ${label}:" >&2
+  cat "${file}" 2>/dev/null >&2 || true
+  exit 1
+}
+
 send_daemon() {
   python3 -c '
 import socket, sys
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.connect(sys.argv[1])
 s.sendall((sys.argv[2] + "\n").encode())
-print(s.recv(4096).decode().strip())
+f = s.makefile("r", encoding="utf-8")
+print(f.readline().strip())
 s.close()
 ' "${SOCK}" "$1"
 }
@@ -75,22 +89,16 @@ fi
 sudo insmod "${LKM_KO}"
 LOADED_LKM=1
 
-sudo "${DAEMON_BIN}" --ebpf "${EBPF_OBJ}" --socket "${SOCK}" > "${TMP_DIR}/daemon.log" 2>&1 &
+sudo "${DAEMON_BIN}" --ebpf "${EBPF_OBJ}" --socket "${SOCK}" </dev/null > "${TMP_DIR}/daemon.log" 2>&1 &
 DAEMON_PID=$!
-for _ in $(seq 1 50); do
-  grep -q "READY — Ring-0 eBPF LSM protection active" "${TMP_DIR}/daemon.log" 2>/dev/null && break
-  sleep 0.1
-done
+wait_for_log "READY — Ring-0 eBPF LSM protection active" "${TMP_DIR}/daemon.log" 50 "aegis-daemon"
 
 AEGIS_BIND="127.0.0.1:${PORT}" \
 AEGIS_REQUIRE_ATTESTATION=1 \
 AEGIS_ALLOWED_TEXT_HASHES="${OFFICIAL_HASH}" \
   "${SERVER_BIN}" > "${TMP_DIR}/server.log" 2>&1 &
 SERVER_PID=$!
-for _ in $(seq 1 30); do
-  grep -q "listening on" "${TMP_DIR}/server.log" 2>/dev/null && break
-  sleep 0.1
-done
+wait_for_log "listening on" "${TMP_DIR}/server.log" 30 "aegis-server"
 
 echo ""
 echo "[TEST 1/6] Unattested session blocked before ATTEST..."
@@ -99,7 +107,7 @@ mkfifo "${FIFO1}"
 "${CLIENT_BIN}" --host 127.0.0.1 --port "${PORT}" --player p5_hero --daemon-sock "${SOCK}" < "${FIFO1}" > "${TMP_DIR}/c1.log" 2>&1 &
 ACTIVE_CLIENT_PID=$!
 exec 3>"${FIFO1}"
-for _ in $(seq 1 30); do grep -q "\[LOCAL\]" "${TMP_DIR}/c1.log" 2>/dev/null && break; sleep 0.1; done
+wait_for_log "\[LOCAL\]" "${TMP_DIR}/c1.log" 30 "aegis-client (c1)"
 
 # Client starts unverified (ATTEST_REQUIRED=1); also test raw server gate via status/reload
 printf "reload\n" >&3
@@ -156,8 +164,8 @@ mkfifo "${FIFO2}"
 "${RESTAMPED_BIN}" --host 127.0.0.1 --port "${PORT}" --player p5_cheater --daemon-sock "${SOCK}" < "${FIFO2}" > "${TMP_DIR}/c2.log" 2>&1 &
 ACTIVE_CLIENT_PID=$!
 exec 4>"${FIFO2}"
-for _ in $(seq 1 30); do grep -q "\[LOCAL\]" "${TMP_DIR}/c2.log" 2>/dev/null && break; sleep 0.1; done
-send_daemon "PROTECT ${ACTIVE_CLIENT_PID}" >/dev/null
+wait_for_log "\[LOCAL\]" "${TMP_DIR}/c2.log" 30 "restamped client (c2)"
+send_daemon "PROTECT ${ACTIVE_CLIENT_PID}" | grep -q "^OK PROTECTED "
 printf "attest\nreload\nquit\n" >&4
 exec 4>&-
 wait "${ACTIVE_CLIENT_PID}" || true

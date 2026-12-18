@@ -12,6 +12,7 @@
  * Exposes /dev/aegis for privileged telemetry queries from aegis-daemon.
  */
 
+#include <linux/capability.h>
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/init.h>
@@ -82,25 +83,27 @@ static bool is_kernel_special_vma(struct mm_struct *mm, struct vm_area_struct *v
     return false;
 }
 
-static int aegis_scan_process_vmas(struct aegis_vma_scan_req *req)
+static int aegis_scan_process_vmas(struct aegis_vma_scan_req *req, u32 target_pid)
 {
     struct pid *pid_struct;
     struct task_struct *task = NULL;
     struct mm_struct *mm = NULL;
+    struct file *exe_file = NULL;
     struct inode *exe_inode = NULL;
     struct vm_area_struct *vma;
     char *path_buf = NULL;
-    u32 target_pid = req->pid;
+    int ret = 0;
 
     if (target_pid == 0)
         return -EINVAL;
 
-    memset(req, 0, sizeof(*req));
     req->pid = target_pid;
 
     rcu_read_lock();
     pid_struct = find_vpid((pid_t)target_pid);
-    task = pid_task(pid_struct, PIDTYPE_PID);
+    task = pid_task(pid_struct, PIDTYPE_TGID);
+    if (!task)
+        task = pid_task(pid_struct, PIDTYPE_PID);
     if (task)
         get_task_struct(task);
     rcu_read_unlock();
@@ -108,7 +111,7 @@ static int aegis_scan_process_vmas(struct aegis_vma_scan_req *req)
     if (!task)
         return -ESRCH;
 
-    strscpy(req->comm, task->comm, sizeof(req->comm));
+    get_task_comm(req->comm, task);
 
     mm = get_task_mm(task);
     if (!mm) {
@@ -118,20 +121,21 @@ static int aegis_scan_process_vmas(struct aegis_vma_scan_req *req)
 
     path_buf = kmalloc(PATH_MAX, GFP_KERNEL);
     if (!path_buf) {
-        mmput(mm);
-        put_task_struct(task);
-        return -ENOMEM;
+        ret = -ENOMEM;
+        goto out_mm;
     }
 
+    /* Pin mm->exe_file safely via RCU so its inode stays valid throughout the walk */
     rcu_read_lock();
-    {
-        struct file *exe_file = rcu_dereference(mm->exe_file);
-        if (exe_file)
-            exe_inode = file_inode(exe_file);
-    }
+    exe_file = get_file_rcu(&mm->exe_file);
     rcu_read_unlock();
+    if (exe_file)
+        exe_inode = file_inode(exe_file);
 
-    mmap_read_lock(mm);
+    if (mmap_read_lock_killable(mm)) {
+        ret = -EINTR;
+        goto out_exe;
+    }
     {
         VMA_ITERATOR(vmi, mm, 0);
 
@@ -166,9 +170,8 @@ static int aegis_scan_process_vmas(struct aegis_vma_scan_req *req)
                     resolved = "<path-err>";
                 }
 
-                /* Check for memfd: fileless executable mappings */
-                if (strncmp(resolved, "/memfd:", 7) == 0 ||
-                    strstr(resolved, "memfd:") != NULL) {
+                /* Check for memfd: fileless executable mappings (exact kernel prefix) */
+                if (strncmp(resolved, "/memfd:", 7) == 0) {
                     anomaly |= AEGIS_VMA_FLAG_MEMFD | AEGIS_VMA_FLAG_UNTRUSTED_PATH;
                     req->memfd_count++;
                     req->untrusted_count++;
@@ -202,21 +205,28 @@ static int aegis_scan_process_vmas(struct aegis_vma_scan_req *req)
     }
     mmap_read_unlock(mm);
 
-    kfree(path_buf);
-    mmput(mm);
-    put_task_struct(task);
-
     if (req->status != 0) {
-        pr_warn("aegis_lkm: VMA anomaly detected pid=%u comm=%s rwx=%u anon_exec=%u untrusted=%u memfd=%u deleted=%u\n",
-                req->pid, req->comm, req->rwx_count, req->anon_exec_count,
-                req->untrusted_count, req->memfd_count, req->deleted_count);
+        pr_warn_ratelimited(
+            "aegis_lkm: VMA anomaly detected pid=%u comm=%s rwx=%u anon_exec=%u untrusted=%u memfd=%u deleted=%u\n",
+            req->pid, req->comm, req->rwx_count, req->anon_exec_count,
+            req->untrusted_count, req->memfd_count, req->deleted_count);
     }
 
-    return 0;
+out_exe:
+    if (exe_file)
+        fput(exe_file);
+    kfree(path_buf);
+out_mm:
+    mmput(mm);
+    put_task_struct(task);
+    return ret;
 }
 
 static long aegis_dev_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
+    if (!capable(CAP_SYS_ADMIN) && !capable(CAP_SYS_PTRACE))
+        return -EPERM;
+
     switch (cmd) {
     case AEGIS_IOC_VERSION: {
         aegis_u32 ver = AEGIS_LKM_ABI_VERSION;
@@ -225,21 +235,21 @@ static long aegis_dev_ioctl(struct file *file, unsigned int cmd, unsigned long a
         return 0;
     }
     case AEGIS_IOC_SCAN_VMA: {
+        struct aegis_vma_scan_req __user *user_req = (struct aegis_vma_scan_req __user *)arg;
         struct aegis_vma_scan_req *req;
+        aegis_u32 target_pid = 0;
         int ret;
+
+        if (get_user(target_pid, &user_req->pid))
+            return -EFAULT;
 
         req = kvzalloc(sizeof(*req), GFP_KERNEL);
         if (!req)
             return -ENOMEM;
 
-        if (copy_from_user(req, (void __user *)arg, sizeof(*req))) {
-            kvfree(req);
-            return -EFAULT;
-        }
-
-        ret = aegis_scan_process_vmas(req);
+        ret = aegis_scan_process_vmas(req, target_pid);
         if (ret == 0) {
-            if (copy_to_user((void __user *)arg, req, sizeof(*req)))
+            if (copy_to_user(user_req, req, sizeof(*req)))
                 ret = -EFAULT;
         }
 
@@ -260,7 +270,7 @@ static struct miscdevice aegis_misc_dev = {
     .minor = MISC_DYNAMIC_MINOR,
     .name  = AEGIS_DEV_NAME,
     .fops  = &aegis_dev_fops,
-    .mode  = 0660,
+    .mode  = 0600,
 };
 
 static int __init aegis_lkm_init(void)

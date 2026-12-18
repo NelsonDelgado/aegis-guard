@@ -36,12 +36,17 @@ public:
         }
 
         int sock = -1;
+        int last_err = 0;
         for (addrinfo* p = res; p != nullptr; p = p->ai_next) {
             sock = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
-            if (sock < 0) continue;
+            if (sock < 0) {
+                last_err = errno;
+                continue;
+            }
             if (::connect(sock, p->ai_addr, p->ai_addrlen) == 0) {
                 break;
             }
+            last_err = errno;
             ::close(sock);
             sock = -1;
         }
@@ -49,7 +54,7 @@ public:
 
         if (sock < 0) {
             throw std::runtime_error("Failed to connect to " + host + ":" + port_str +
-                                     " (" + std::strerror(errno) + ")");
+                                     " (" + std::strerror(last_err) + ")");
         }
         fd_ = sock;
     }
@@ -61,15 +66,25 @@ public:
         std::string payload = line + "\n";
         size_t sent = 0;
         while (sent < payload.size()) {
-            ssize_t n = ::send(fd_, payload.data() + sent, payload.size() - sent, 0);
-            if (n <= 0) {
-                throw std::runtime_error("send() failed");
+#ifdef MSG_NOSIGNAL
+            const int flags = MSG_NOSIGNAL;
+#else
+            const int flags = 0;
+#endif
+            ssize_t n = ::send(fd_, payload.data() + sent, payload.size() - sent, flags);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                throw std::runtime_error(std::string("send() failed: ") + std::strerror(errno));
+            }
+            if (n == 0) {
+                throw std::runtime_error("send() returned 0");
             }
             sent += static_cast<size_t>(n);
         }
     }
 
     std::optional<std::string> recv_line() {
+        static constexpr size_t MAX_LINE_BYTES = 16384;
         if (fd_ < 0) return std::nullopt;
         while (true) {
             auto pos = recv_buf_.find('\n');
@@ -81,12 +96,23 @@ public:
                 recv_buf_.erase(0, pos + 1);
                 return line;
             }
+            if (recv_buf_.size() >= MAX_LINE_BYTES) {
+                recv_buf_.clear();
+                return std::nullopt;
+            }
             char tmp[512];
             ssize_t n = ::recv(fd_, tmp, sizeof(tmp), 0);
-            if (n <= 0) {
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                return std::nullopt;
+            }
+            if (n == 0) {
                 if (!recv_buf_.empty()) {
                     std::string tail = std::move(recv_buf_);
                     recv_buf_.clear();
+                    if (!tail.empty() && tail.back() == '\r') {
+                        tail.pop_back();
+                    }
                     return tail;
                 }
                 return std::nullopt;

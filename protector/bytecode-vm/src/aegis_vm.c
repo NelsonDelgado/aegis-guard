@@ -20,6 +20,8 @@ typedef struct {
     bool zf;
 } AegisVmState;
 
+static volatile uint32_t g_vm_cfg_gate = 1u;
+
 static inline uint64_t vm_rol64(uint64_t v, uint8_t bits) {
     bits &= 63u;
     if (bits == 0) return v;
@@ -28,11 +30,11 @@ static inline uint64_t vm_rol64(uint64_t v, uint8_t bits) {
 
 __attribute__((noinline, annotate("aegis_protect")))
 static uint64_t vm_hash_mix_round(uint64_t acc, uint64_t data) {
+    if (g_vm_cfg_gate == 0u) {
+        return acc ^ data;
+    }
     uint64_t mixed = (acc ^ data) * VM_FNV_PRIME;
     mixed ^= (mixed >> 29);
-    if ((mixed & 1u) != 0) {
-        return vm_rol64(mixed, 13);
-    }
     return vm_rol64(mixed, 13);
 }
 
@@ -248,17 +250,10 @@ uint64_t aegis_vm_compute_token(uint64_t nonce,
                                 uint64_t text_hash_lo,
                                 uint64_t text_hash_hi,
                                 uint64_t integrity_flags) {
-    uint64_t ctx[4] = { nonce, text_hash_lo, text_hash_hi, integrity_flags };
-    if (nonce == 0 && integrity_flags == 0) {
-        return aegis_vm_exec(
-            AEGIS_VM_PROG_ATTEST_TOKEN,
-            sizeof(AEGIS_VM_PROG_ATTEST_TOKEN),
-            AEGIS_VM_TOK_K0,
-            AEGIS_VM_TOK_KSTEP,
-            NULL,
-            0,
-            ctx);
+    if (g_vm_cfg_gate == 0u) {
+        return 0u;
     }
+    uint64_t ctx[4] = { nonce, text_hash_lo, text_hash_hi, integrity_flags };
     return aegis_vm_exec(
         AEGIS_VM_PROG_ATTEST_TOKEN,
         sizeof(AEGIS_VM_PROG_ATTEST_TOKEN),

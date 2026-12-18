@@ -1,7 +1,6 @@
 #ifndef AEGIS_VM_H
 #define AEGIS_VM_H
 
-#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus

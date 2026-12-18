@@ -4,6 +4,7 @@
 // Because .rodata is outside .text, sealing the binary never modifies .text bytes.
 
 #include "../src/sha256.h"
+#include "../src/stamp_internal.h"
 
 #include <elf.h>
 #include <errno.h>
@@ -13,19 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct {
-    uint8_t  magic[16];
-    uint64_t text_vaddr_offset;
-    uint64_t text_size;
-    uint64_t baseline_trap_count;
-    uint8_t  expected_sha256[32];
-    uint32_t sealed;
-    uint32_t reserved;
-} AegisIntegrityStamp;
-
-static const uint8_t SIG_MAGIC[16] = {
-    'A','E','G','I','S','_','S','I','G','_','V','1', 0, 0, 0, 0
-};
+static const uint8_t SIG_MAGIC[16] = AEGIS_SIG_MAGIC_INIT;
 
 static uint64_t count_traps_for_arch(uint16_t e_machine, const uint8_t *buf, size_t len) {
     uint64_t count = 0;
@@ -83,28 +72,50 @@ int main(int argc, char **argv) {
     }
 
     Elf64_Ehdr *ehdr = (Elf64_Ehdr *)data;
-    if (memcmp(ehdr->e_ident, ELFMAG, SELFMAG) != 0 || ehdr->e_ident[EI_CLASS] != ELFCLASS64) {
-        fprintf(stderr, "[aegis-stamp] Not a 64-bit ELF binary.\n");
+    if (memcmp(ehdr->e_ident, ELFMAG, SELFMAG) != 0 ||
+        ehdr->e_ident[EI_CLASS] != ELFCLASS64 ||
+        ehdr->e_ident[EI_DATA] != ELFDATA2LSB) {
+        fprintf(stderr, "[aegis-stamp] Not a 64-bit little-endian ELF binary.\n");
         free(data);
         fclose(f);
         return 1;
     }
 
-    if (ehdr->e_shoff == 0 || ehdr->e_shstrndx >= ehdr->e_shnum) {
-        fprintf(stderr, "[aegis-stamp] Missing section headers.\n");
+    uint64_t ufsize = (uint64_t)fsize;
+    if (ehdr->e_shoff == 0 ||
+        ehdr->e_shnum == 0 ||
+        ehdr->e_shentsize != sizeof(Elf64_Shdr) ||
+        ehdr->e_shstrndx >= ehdr->e_shnum ||
+        ehdr->e_shoff > ufsize ||
+        (uint64_t)ehdr->e_shnum * sizeof(Elf64_Shdr) > ufsize - ehdr->e_shoff) {
+        fprintf(stderr, "[aegis-stamp] Invalid or out-of-bounds section headers.\n");
         free(data);
         fclose(f);
         return 1;
     }
 
     Elf64_Shdr *shdrs = (Elf64_Shdr *)(data + ehdr->e_shoff);
-    const char *shstrtab = (const char *)(data + shdrs[ehdr->e_shstrndx].sh_offset);
+    Elf64_Shdr *shstr_hdr = &shdrs[ehdr->e_shstrndx];
+    if (shstr_hdr->sh_offset > ufsize || shstr_hdr->sh_size > ufsize - shstr_hdr->sh_offset) {
+        fprintf(stderr, "[aegis-stamp] Section header string table out of bounds.\n");
+        free(data);
+        fclose(f);
+        return 1;
+    }
+    const char *shstrtab = (const char *)(data + shstr_hdr->sh_offset);
 
     Elf64_Shdr *text_hdr = NULL;
     Elf64_Shdr *rodata_hdr = NULL;
 
     for (uint16_t i = 0; i < ehdr->e_shnum; ++i) {
+        if (shdrs[i].sh_name >= shstr_hdr->sh_size) {
+            continue;
+        }
         const char *name = shstrtab + shdrs[i].sh_name;
+        size_t max_name = (size_t)(shstr_hdr->sh_size - shdrs[i].sh_name);
+        if (memchr(name, '\0', max_name) == NULL) {
+            continue;
+        }
         if (strcmp(name, ".text") == 0) {
             text_hdr = &shdrs[i];
         } else if (strcmp(name, ".rodata") == 0) {
@@ -119,8 +130,8 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    if (text_hdr->sh_offset + text_hdr->sh_size > (uint64_t)fsize ||
-        rodata_hdr->sh_offset + rodata_hdr->sh_size > (uint64_t)fsize) {
+    if (text_hdr->sh_offset > ufsize || text_hdr->sh_size > ufsize - text_hdr->sh_offset ||
+        rodata_hdr->sh_offset > ufsize || rodata_hdr->sh_size > ufsize - rodata_hdr->sh_offset) {
         fprintf(stderr, "[aegis-stamp] Section offsets out of bounds.\n");
         free(data);
         fclose(f);
@@ -171,7 +182,11 @@ int main(int argc, char **argv) {
     uint64_t text_vaddr = (uint64_t)text_hdr->sh_addr;
     uint64_t text_size  = (uint64_t)text_hdr->sh_size;
 
-    fclose(f);
+    if (fclose(f) != 0) {
+        perror("fclose");
+        free(data);
+        return 1;
+    }
     free(data);
 
     printf("[aegis-stamp] Sealed %s\n", path);

@@ -13,7 +13,7 @@ use aya_ebpf::{
         bpf_ktime_get_ns, bpf_probe_read_kernel, bpf_probe_read_kernel_str_bytes,
     },
     macros::{lsm, map},
-    maps::{Array, HashMap, RingBuf},
+    maps::{HashMap, PerCpuArray, RingBuf},
     programs::LsmContext,
 };
 use btf_offsets::{
@@ -38,9 +38,20 @@ static ALLOWED_PIDS: HashMap<u32, u8> = HashMap::with_max_entries(32, 0);
 #[map]
 static EVENTS: RingBuf = RingBuf::with_byte_size(256 * 1024, 0);
 
-/// Cumulative Ring-0 block/audit counters (index 0).
+/// Cumulative Ring-0 block/audit counters per CPU (index 0, summed in daemon).
 #[map]
-static STATS: Array<AegisKernelStats> = Array::with_max_entries(1, 0);
+static STATS: PerCpuArray<AegisKernelStats> = PerCpuArray::with_max_entries(1, 0);
+
+/// Preserve an upstream LSM error code while keeping the return value within
+/// the [-4095, -1] range accepted by the Linux eBPF LSM verifier.
+#[inline(always)]
+fn preserve_prev_ret(prev_ret: i64) -> i32 {
+    if prev_ret < 0 && prev_ret >= -4095 {
+        prev_ret as i32
+    } else {
+        EPERM
+    }
+}
 
 #[inline(always)]
 fn is_target_protected(target_pid: u32) -> bool {
@@ -112,7 +123,7 @@ fn try_ptrace_access_check(ctx: &LsmContext) -> Result<i32, i64> {
     let mode: u32 = ctx.arg(1);
     let prev_ret: i64 = ctx.arg(2);
     if prev_ret != 0 {
-        return Ok(EPERM);
+        return Ok(preserve_prev_ret(prev_ret));
     }
     if child_ptr.is_null() {
         return Ok(0);
@@ -151,7 +162,7 @@ fn try_file_open(ctx: &LsmContext) -> Result<i32, i64> {
     let file_ptr: *const u8 = ctx.arg(0);
     let prev_ret: i64 = ctx.arg(1);
     if prev_ret != 0 {
-        return Ok(EPERM);
+        return Ok(preserve_prev_ret(prev_ret));
     }
     if file_ptr.is_null() {
         return Ok(0);
@@ -213,9 +224,11 @@ fn try_file_open(ctx: &LsmContext) -> Result<i32, i64> {
 
     let mut target_pid: u32 = 0;
     let mut saw_digit = false;
+    let mut terminated = false;
     for i in 0..10 {
         let b = pid_buf[i];
         if b == 0 {
+            terminated = true;
             break;
         }
         if b < b'0' || b > b'9' {
@@ -223,6 +236,9 @@ fn try_file_open(ctx: &LsmContext) -> Result<i32, i64> {
         }
         saw_digit = true;
         target_pid = target_pid.saturating_mul(10).saturating_add((b - b'0') as u32);
+    }
+    if !terminated && pid_buf[10] != 0 {
+        return Ok(0);
     }
 
     if !saw_digit || !is_target_protected(target_pid) {
@@ -258,7 +274,7 @@ fn try_task_kill(ctx: &LsmContext) -> Result<i32, i64> {
     let sig: i32 = ctx.arg(2);
     let prev_ret: i64 = ctx.arg(4);
     if prev_ret != 0 {
-        return Ok(EPERM);
+        return Ok(preserve_prev_ret(prev_ret));
     }
     if target_ptr.is_null() || sig == 0 {
         return Ok(0);

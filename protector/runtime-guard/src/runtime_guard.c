@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "aegis_guard.h"
 #include "sha256.h"
+#include "stamp_internal.h"
 
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -14,23 +15,9 @@
 #include <time.h>
 #include <unistd.h>
 
-/* Post-link integrity stamp stored in .rodata (outside .text so stamping
- * does not alter any byte of the .text section). */
-#define AEGIS_SIG_MAGIC "AEGIS_SIG_V1\0\0\0"
-
-typedef struct {
-    uint8_t  magic[16];
-    uint64_t text_vaddr_offset;
-    uint64_t text_size;
-    uint64_t baseline_trap_count;
-    uint8_t  expected_sha256[32];
-    uint32_t sealed;
-    uint32_t reserved;
-} AegisIntegrityStamp;
-
 __attribute__((used, aligned(8)))
 const AegisIntegrityStamp g_aegis_integrity_stamp = {
-    .magic = { 'A','E','G','I','S','_','S','I','G','_','V','1', 0, 0, 0, 0 },
+    .magic = AEGIS_SIG_MAGIC_INIT,
     .text_vaddr_offset = 0,
     .text_size = 0,
     .baseline_trap_count = 0,
@@ -215,7 +202,8 @@ uint32_t aegis_guard_check_breakpoints(AegisGuardReport *report) {
         }
 #elif defined(__aarch64__)
         uint32_t insn = 0;
-        memcpy(&insn, (const void *)fn, 4);
+        uint8_t insn_bytes[4] = { fn[0], fn[1], fn[2], fn[3] };
+        memcpy(&insn, insn_bytes, 4);
         if ((insn & 0xFFE0001Fu) == 0xD4200000u) {
             flags |= AEGIS_TAMPER_BREAKPOINT;
             if (report) {
@@ -270,6 +258,8 @@ uint32_t aegis_guard_check_debugger(AegisGuardReport *report) {
     }
     buf[n] = '\0';
 
+    /* NOTE: Substring match without leading '\n' is intentionally retained here
+     * to be demonstrated and hardened in Phase 6 (Purple Team Red -> Blue PoC). */
     const char *needle = "TracerPid:";
     const char *p = strstr(buf, needle);
     if (!p) {
@@ -303,6 +293,9 @@ typedef struct {
     char offending_so[160];
 } SharedObjAudit;
 
+/* NOTE: Substring checks ("linux-vdso.so", "libc.so") and raw prefix checks
+ * without canonical path resolution are intentionally retained here for the
+ * Phase 6 Purple Team bypass + hardening PoC. */
 static bool is_trusted_library_path(const char *name) {
     if (!name || name[0] == '\0') return true; /* main executable */
     if (strstr(name, "linux-vdso.so") != NULL) return true;
@@ -382,24 +375,11 @@ uint32_t aegis_guard_check_preload_and_got(AegisGuardReport *report) {
     return flags;
 }
 
-static inline uint64_t read_hw_counter(void) {
-#if defined(__x86_64__)
-    uint32_t lo = 0, hi = 0;
-    __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi));
-    return ((uint64_t)hi << 32) | lo;
-#elif defined(__aarch64__)
-    uint64_t val = 0;
-    __asm__ __volatile__("mrs %0, cntvct_el0" : "=r"(val));
-    return val;
-#else
-    return 0;
-#endif
-}
-
 uint32_t aegis_guard_check_timing(AegisGuardReport *report) {
     struct timespec t0, t1;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
-    uint64_t c0 = read_hw_counter();
+    if (clock_gettime(CLOCK_MONOTONIC, &t0) != 0) {
+        return AEGIS_OK;
+    }
 
     /* Short deterministic arithmetic block (normally < 100 us; > 100 ms implies single-stepping/pause) */
     volatile uint64_t acc = 0x9e3779b97f4a7c15ULL;
@@ -409,13 +389,14 @@ uint32_t aegis_guard_check_timing(AegisGuardReport *report) {
     }
     (void)acc;
 
-    uint64_t c1 = read_hw_counter();
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    (void)c0;
-    (void)c1;
+    if (clock_gettime(CLOCK_MONOTONIC, &t1) != 0) {
+        return AEGIS_OK;
+    }
 
-    uint64_t elapsed_ns = (uint64_t)(t1.tv_sec - t0.tv_sec) * 1000000000ULL
-                        + (uint64_t)(t1.tv_nsec - t0.tv_nsec);
+    int64_t sec_diff = (int64_t)t1.tv_sec - (int64_t)t0.tv_sec;
+    int64_t nsec_diff = (int64_t)t1.tv_nsec - (int64_t)t0.tv_nsec;
+    int64_t total_ns = sec_diff * 1000000000LL + nsec_diff;
+    uint64_t elapsed_ns = total_ns > 0 ? (uint64_t)total_ns : 0ULL;
 
     if (report) {
         report->timing_ns = elapsed_ns;

@@ -10,13 +10,26 @@ cd "${ROOT_DIR}"
 
 SERVER_BIN="./target-app/server/target/debug/aegis-server"
 CLIENT_BIN="./target-app/client/aegis-client-baseline"
-PATCHED_BIN="./target-app/client/aegis-client-baseline.patched"
 MEM_READER="./redteam-suite/mem-reader/mem-reader"
 ELF_PATCHER="./redteam-suite/elf-patcher/elf-patcher"
 
 TMP_DIR="$(mktemp -d /tmp/aegis-phase0.XXXXXX)"
+PATCHED_BIN="${TMP_DIR}/aegis-client-baseline.patched"
 SERVER_PID=""
 CLIENT_PID=""
+
+wait_for_log() {
+  local pattern="$1" file="$2" retries="${3:-30}" label="${4:-process}"
+  for _ in $(seq 1 "${retries}"); do
+    if grep -q "${pattern}" "${file}" 2>/dev/null; then
+      return 0
+    fi
+    sleep 0.1
+  done
+  echo "[FAIL] Timed out waiting for ${label} (pattern: ${pattern}):" >&2
+  cat "${file}" 2>/dev/null >&2 || true
+  exit 1
+}
 
 cleanup() {
   if [ -n "${CLIENT_PID}" ] && kill -0 "${CLIENT_PID}" 2>/dev/null; then
@@ -41,12 +54,7 @@ AEGIS_BIND="127.0.0.1:${PORT}" "${SERVER_BIN}" > "${TMP_DIR}/server.log" 2>&1 &
 SERVER_PID=$!
 
 # Wait for server to bind
-for _ in $(seq 1 30); do
-  if grep -q "listening on" "${TMP_DIR}/server.log" 2>/dev/null; then
-    break
-  fi
-  sleep 0.1
-done
+wait_for_log "listening on" "${TMP_DIR}/server.log" 30 "aegis-server"
 
 echo ""
 echo "[TEST 1/2] External Memory Tampering (/proc/<pid>/mem)"
@@ -62,12 +70,7 @@ CLIENT_PID=$!
 exec 3>"${FIFO}"
 
 # Wait for client handshake
-for _ in $(seq 1 30); do
-  if grep -q "\[LOCAL\]" "${TMP_DIR}/client.log" 2>/dev/null; then
-    break
-  fi
-  sleep 0.1
-done
+wait_for_log "\[LOCAL\]" "${TMP_DIR}/client.log" 30 "aegis-client-baseline"
 
 echo "Client started (PID=${CLIENT_PID}). Modifying memory externally -> HP=9999, SCORE=133700..."
 "${MEM_READER}" "${CLIENT_PID}" --set-hp 9999 --set-score 133700
@@ -127,6 +130,6 @@ fi
 echo ""
 echo "================================================================"
 echo " ALL PHASE 0 BASELINE CHECKS PASSED!"
-echo " Next: inspect target-app/client/aegis-client in GDB/Ghidra,"
+echo " Next: inspect target-app/client/aegis-client-baseline in GDB/Ghidra,"
 echo " then proceed to Phase 1 (runtime-guard anti-tamper)."
 echo "================================================================"

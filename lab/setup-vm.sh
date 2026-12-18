@@ -50,11 +50,15 @@ setup_system() {
     libssl-dev \
     zstd \
     netcat-openbsd \
-    "linux-headers-$(uname -r)" \
     linux-tools-common \
-    linux-tools-generic \
+    linux-tools-generic
+
+  # Install kernel-version-matched headers and tools separately so a missing
+  # minor-version package never blocks installation of the core toolchain above.
+  apt-get install -y --no-install-recommends \
+    "linux-headers-$(uname -r)" \
     "linux-tools-$(uname -r)" || {
-      log "Specific linux-tools-$(uname -r) package unavailable; ensuring bpftool via generic tools..."
+      log "Specific linux-headers/tools-$(uname -r) package unavailable; ensuring generic packages..."
       apt-get install -y --no-install-recommends linux-headers-generic linux-tools-common linux-tools-generic
     }
 
@@ -111,10 +115,14 @@ setup_user() {
   if [ ! -x "${HOME}/.cargo/bin/bpf-linker" ]; then
     log "Installing bpf-linker v0.13.0 for Aya eBPF..."
     ARCH_TRIPLE="$(uname -m)-unknown-linux-musl"
-    curl -fsSL "https://github.com/aya-rs/bpf-linker/releases/download/v0.13.0/bpf-linker-${ARCH_TRIPLE}.tar.zst" -o /tmp/bpf-linker.tar.zst \
-      && tar --zstd -xf /tmp/bpf-linker.tar.zst -C "${HOME}/.cargo/bin" \
-      && rm -f /tmp/bpf-linker.tar.zst \
-      || log "WARNING: bpf-linker download skipped; install manually before Phase 3."
+    TMP_BPF_TAR="/tmp/bpf-linker-$$.tar.zst"
+    if curl -fsSL "https://github.com/aya-rs/bpf-linker/releases/download/v0.13.0/bpf-linker-${ARCH_TRIPLE}.tar.zst" -o "${TMP_BPF_TAR}" \
+      && tar --zstd -xf "${TMP_BPF_TAR}" -C "${HOME}/.cargo/bin"; then
+      log "bpf-linker installed."
+    else
+      log "WARNING: bpf-linker download skipped; install manually before Phase 3."
+    fi
+    rm -f "${TMP_BPF_TAR}"
   fi
 
   # Install pwndbg (lightweight GDB enhancement for Phase 0+ RE) if not already installed
@@ -168,7 +176,13 @@ case "${MODE}" in
   --all)
     if [ "$(id -u)" -eq 0 ]; then
       setup_system
-      print_diagnostics
+      if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ]; then
+        log "Running user-level setup for ${SUDO_USER}..."
+        su - "${SUDO_USER}" -c "bash '$0' --user"
+      else
+        log "WARNING: Running --all as root without SUDO_USER; run '$0 --user' as your regular user for Rust/pwndbg."
+        print_diagnostics
+      fi
     else
       sudo bash "$0" --system
       setup_user

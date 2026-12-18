@@ -21,12 +21,12 @@ Both binaries are built from the same `target-app/client/src/main.cpp` source fi
 
 | Function | Baseline instructions | Protected instructions | Baseline branches/cmovs | Protected branches/cmovs | Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `can_shoot()` | 11 | 75 | 3 | 20 | Flattened into a randomized 32-bit state dispatcher with two decoy states and volatile-backed opaque predicates |
-| `verify_license_key()` | 36 | 78 | 8 | 17 | Flattened wrapper delegating key checks to `aegis_vm_verify_license()` and `aegis_vm_exec()` |
+| `can_shoot()` | 11 | 74 | 3 | 20 | Flattened into a randomized 32-bit state dispatcher with two decoy states and volatile-backed opaque predicates |
+| `verify_license_key()` | 36 | 77 | 8 | 17 | Flattened wrapper delegating key checks to `aegis_vm_verify_license()` and `aegis_vm_exec()` |
 | `print_protected_banner()` | 7 | 38 | 2 | 2 | Allocates stack buffers and invokes `__aegis_decrypt_str()` on encrypted `.rodata` blobs |
-| `aegis_vm_exec()` | N/A | 632 | N/A | N/A | Custom 18-opcode register VM executing rolling-key-masked bytecode |
+| `aegis_vm_exec()` | N/A | 624 | N/A | N/A | Custom 18-opcode register VM executing rolling-key-masked bytecode (`4/4` annotated VM helpers flattened) |
 
-The total `.text` section size of `aegis-client` grew from `19872` bytes (Phase 1 only) to `24240` bytes (Phase 1 + Phase 2), adding `4368` bytes for the obfuscated control flow, string decryptor, and custom bytecode VM.
+The total `.text` section size of `aegis-client` grew from `19872` bytes (Phase 1 only) to `24240` bytes (Phase 1 + Phase 2, adding `4368` bytes for obfuscated control flow, string decryptor, and Bytecode VM), and to `32608` bytes in the current Phase 5 build (`baseline_traps=33`, adding the remote attestation client, 256-bit hash folding, and full CFF across all 4 annotated VM helpers).
 
 ## What changes in Ghidra
 

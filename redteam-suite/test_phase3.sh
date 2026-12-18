@@ -51,16 +51,24 @@ if ! grep -qw bpf /sys/kernel/security/lsm; then
 fi
 echo "Active kernel LSMs: $(cat /sys/kernel/security/lsm)"
 
+wait_for_log() {
+  local pattern="$1" file="$2" retries="${3:-30}" label="${4:-process}"
+  for _ in $(seq 1 "${retries}"); do
+    if grep -q "${pattern}" "${file}" 2>/dev/null; then
+      return 0
+    fi
+    sleep 0.1
+  done
+  echo "[FAIL] Timed out waiting for ${label}:" >&2
+  cat "${file}" 2>/dev/null >&2 || true
+  exit 1
+}
+
 # Start authoritative Rust server
 PORT=17780
 AEGIS_BIND="127.0.0.1:${PORT}" "${SERVER_BIN}" > "${TMP_DIR}/server.log" 2>&1 &
 SERVER_PID=$!
-for _ in $(seq 1 30); do
-  if grep -q "listening on" "${TMP_DIR}/server.log" 2>/dev/null; then
-    break
-  fi
-  sleep 0.1
-done
+wait_for_log "listening on" "${TMP_DIR}/server.log" 30 "aegis-server"
 
 # Start protected aegis-client over FIFO so it stays alive
 FIFO="${TMP_DIR}/client.in"
@@ -69,33 +77,17 @@ mkfifo "${FIFO}"
 CLIENT_PID=$!
 exec 3>"${FIFO}"
 
-for _ in $(seq 1 30); do
-  if grep -q "\[LOCAL\]" "${TMP_DIR}/client.log" 2>/dev/null; then
-    break
-  fi
-  sleep 0.1
-done
+wait_for_log "\[LOCAL\]" "${TMP_DIR}/client.log" 30 "aegis-client"
 
 STATE_ADDR="$(grep '&g_player_state=' "${TMP_DIR}/client.log" | awk '{print $3}')"
 echo "Protected target running: PID=${CLIENT_PID}, &g_player_state=${STATE_ADDR}"
 
 # Start privileged aegis-daemon (loads eBPF LSM hooks and protects CLIENT_PID)
 SOCK="${TMP_DIR}/aegis-daemon.sock"
-sudo "${DAEMON_BIN}" --ebpf "${EBPF_OBJ}" --socket "${SOCK}" --protect-pid "${CLIENT_PID}" > "${TMP_DIR}/daemon.log" 2>&1 &
+sudo "${DAEMON_BIN}" --ebpf "${EBPF_OBJ}" --socket "${SOCK}" --protect-pid "${CLIENT_PID}" </dev/null > "${TMP_DIR}/daemon.log" 2>&1 &
 DAEMON_PID=$!
 
-for _ in $(seq 1 50); do
-  if grep -q "READY — Ring-0 eBPF LSM protection active" "${TMP_DIR}/daemon.log" 2>/dev/null; then
-    break
-  fi
-  sleep 0.1
-done
-
-if ! grep -q "READY — Ring-0 eBPF LSM protection active" "${TMP_DIR}/daemon.log" 2>/dev/null; then
-  echo "[FAIL] aegis-daemon failed to start:"
-  cat "${TMP_DIR}/daemon.log"
-  exit 1
-fi
+wait_for_log "READY — Ring-0 eBPF LSM protection active" "${TMP_DIR}/daemon.log" 50 "aegis-daemon"
 echo "aegis-daemon active and protecting PID=${CLIENT_PID}."
 
 echo ""
@@ -184,29 +176,39 @@ echo ""
 echo "[TEST 5/5] External SIGSTOP Blocked + RingBuf Alerts & Daemon Telemetry"
 echo "----------------------------------------------------------------"
 set +e
-KILL_OUT="$(/bin/kill -STOP "${CLIENT_PID}" 2>&1)"
+KILL_OUT="$(env kill -STOP "${CLIENT_PID}" 2>&1)"
 RC=$?
 set -e
 echo "${KILL_OUT:-"(no output)"}"
-if [ "${RC}" -eq 0 ]; then
-  echo "[FAIL] TEST 5: External SIGSTOP was not blocked!"
+if [ "${RC}" -eq 0 ] || ! echo "${KILL_OUT}" | grep -qi "Operation not permitted"; then
+  echo "[FAIL] TEST 5: Expected EPERM blocking external SIGSTOP (rc=${RC})."
   exit 1
 fi
 
 # Give RingBuf consumer a moment to flush all events
 sleep 0.3
 
-# Query STATS via daemon Unix control socket
+# Query STATS via daemon Unix control socket (read full line until '\n')
 STATS_OUT="$(python3 - "${SOCK}" <<'PYEOF'
 import socket, sys
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.connect(sys.argv[1])
 s.sendall(b"STATS\n")
-print(s.recv(1024).decode().strip())
+f = s.makefile("r", encoding="utf-8")
+print(f.readline().strip())
 s.close()
 PYEOF
 )"
 echo "Daemon socket telemetry: ${STATS_OUT}"
+python3 - "${STATS_OUT}" <<'PYEOF'
+import sys
+line = sys.argv[1]
+kv = dict(p.split("=", 1) for p in line.split()[1:] if "=" in p)
+assert int(kv.get("blocked_ptrace", "0")) >= 2, line
+assert int(kv.get("blocked_proc_mem", "0")) >= 1, line
+assert int(kv.get("blocked_proc_maps", "0")) >= 1, line
+assert int(kv.get("blocked_signals", "0")) >= 1, line
+PYEOF
 
 # Confirm protected client is still healthy and untampered
 printf "guard\nlocal\nshoot\nquit\n" >&3
@@ -225,7 +227,7 @@ if grep -q "STATUS: CLEAN" "${TMP_DIR}/client.log" \
    && grep -q "hook=file_open(/proc/mem)" "${TMP_DIR}/daemon.log" \
    && grep -q "hook=file_open(/proc/maps)" "${TMP_DIR}/daemon.log" \
    && grep -q "hook=task_kill" "${TMP_DIR}/daemon.log"; then
-  echo "[PASS] TEST 5: All 4 Ring-0 hooks emitted real-time RingBuf alerts and client stayed untampered."
+  echo "[PASS] TEST 5: All 3 Ring-0 LSM hooks (4 event channels) emitted real-time RingBuf alerts and client stayed untampered."
 else
   echo "[FAIL] TEST 5: Missing expected RingBuf alerts or client state mismatch."
   cat "${TMP_DIR}/client.log"

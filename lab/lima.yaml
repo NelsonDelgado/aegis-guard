@@ -37,14 +37,14 @@ provision:
     script: |
       #!/usr/bin/env bash
       set -euxo pipefail
-      if [ -x /workspace/aegis-guard/lab/setup-vm.sh ]; then
+      if [ -f /workspace/aegis-guard/lab/setup-vm.sh ]; then
         bash /workspace/aegis-guard/lab/setup-vm.sh --system
       fi
   - mode: user
     script: |
       #!/usr/bin/env bash
       set -euxo pipefail
-      if [ -x /workspace/aegis-guard/lab/setup-vm.sh ]; then
+      if [ -f /workspace/aegis-guard/lab/setup-vm.sh ]; then
         bash /workspace/aegis-guard/lab/setup-vm.sh --user
       fi
 

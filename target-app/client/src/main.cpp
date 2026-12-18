@@ -14,11 +14,13 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <string>
 
@@ -100,11 +102,65 @@ void print_protected_banner(int mode) {
 
 namespace {
 
-int parse_kv_int(const std::string& line, const std::string& key, int fallback) {
+static inline uint64_t rotl64(uint64_t x, unsigned r) {
+    return (x << r) | (x >> (64u - r));
+}
+
+void fold_sha256_to_words(const uint8_t hash[32], uint64_t* out_h0, uint64_t* out_h1) {
+    uint64_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+    std::memcpy(&w0, hash + 0, sizeof(w0));
+    std::memcpy(&w1, hash + 8, sizeof(w1));
+    std::memcpy(&w2, hash + 16, sizeof(w2));
+    std::memcpy(&w3, hash + 24, sizeof(w3));
+    *out_h0 = w0 ^ rotl64(w2, 13);
+    *out_h1 = w1 ^ rotl64(w3, 29);
+}
+
+int32_t saturating_add_i32(int32_t a, int32_t b) {
+    int64_t sum = static_cast<int64_t>(a) + static_cast<int64_t>(b);
+    if (sum > std::numeric_limits<int32_t>::max()) return std::numeric_limits<int32_t>::max();
+    if (sum < std::numeric_limits<int32_t>::min()) return std::numeric_limits<int32_t>::min();
+    return static_cast<int32_t>(sum);
+}
+
+std::string sanitize_token(const std::string& input) {
+    std::string out;
+    out.reserve(input.size());
+    for (char c : input) {
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n') {
+            out.push_back(c);
+        }
+    }
+    return out.empty() ? "agent0" : out;
+}
+
+bool parse_u64_strict(const std::string& s, uint64_t* out) {
+    if (s.empty()) return false;
+    errno = 0;
+    char* end = nullptr;
+    unsigned long long val = std::strtoull(s.c_str(), &end, 0);
+    if (errno != 0 || end == s.c_str() || *end != '\0') {
+        return false;
+    }
+    *out = static_cast<uint64_t>(val);
+    return true;
+}
+
+size_t find_kv_token(const std::string& line, const std::string& key) {
     std::string needle = key + "=";
-    auto pos = line.find(needle);
+    size_t pos = 0;
+    while ((pos = line.find(needle, pos)) != std::string::npos) {
+        if (pos == 0 || line[pos - 1] == ' ' || line[pos - 1] == '\t') {
+            return pos + needle.size();
+        }
+        pos += 1;
+    }
+    return std::string::npos;
+}
+
+int parse_kv_int(const std::string& line, const std::string& key, int fallback) {
+    auto pos = find_kv_token(line, key);
     if (pos == std::string::npos) return fallback;
-    pos += needle.size();
     auto end = line.find_first_of(" \t\r\n", pos);
     std::string val = line.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
     try {
@@ -115,10 +171,8 @@ int parse_kv_int(const std::string& line, const std::string& key, int fallback) 
 }
 
 std::string parse_kv_str(const std::string& line, const std::string& key) {
-    std::string needle = key + "=";
-    auto pos = line.find(needle);
+    auto pos = find_kv_token(line, key);
     if (pos == std::string::npos) return "";
-    pos += needle.size();
     auto end = line.find_first_of(" \t\r\n", pos);
     return line.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
 }
@@ -127,11 +181,9 @@ bool query_daemon_attest_report(const std::string& sock_path,
                                 pid_t pid,
                                 uint64_t nonce,
                                 uint64_t* out_flags,
-                                uint64_t* out_kmac,
-                                std::string* out_raw) {
+                                uint64_t* out_kmac) {
     *out_flags = 0;
     *out_kmac = 0;
-    if (out_raw) *out_raw = "";
 
     int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return false;
@@ -153,32 +205,63 @@ bool query_daemon_attest_report(const std::string& sock_path,
     int n = std::snprintf(req, sizeof(req), "ATTEST_REPORT %d 0x%016llx\n",
                           static_cast<int>(pid),
                           static_cast<unsigned long long>(nonce));
-    if (n <= 0 || ::send(fd, req, static_cast<size_t>(n), 0) != n) {
+    if (n <= 0 || n >= static_cast<int>(sizeof(req))) {
         ::close(fd);
         return false;
     }
 
-    char buf[512] = {0};
-    ssize_t got = ::recv(fd, buf, sizeof(buf) - 1, 0);
-    ::close(fd);
-    if (got <= 0) return false;
+    size_t sent = 0;
+    while (sent < static_cast<size_t>(n)) {
+#ifdef MSG_NOSIGNAL
+        const int send_flags = MSG_NOSIGNAL;
+#else
+        const int send_flags = 0;
+#endif
+        ssize_t w = ::send(fd, req + sent, static_cast<size_t>(n) - sent, send_flags);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            return false;
+        }
+        if (w == 0) {
+            ::close(fd);
+            return false;
+        }
+        sent += static_cast<size_t>(w);
+    }
 
-    std::string reply(buf, static_cast<size_t>(got));
-    while (!reply.empty() && (reply.back() == '\n' || reply.back() == '\r')) {
+    std::string reply;
+    char buf[512];
+    while (reply.size() < 4096) {
+        ssize_t got = ::recv(fd, buf, sizeof(buf), 0);
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            return false;
+        }
+        if (got == 0) break;
+        reply.append(buf, static_cast<size_t>(got));
+        if (reply.find('\n') != std::string::npos) break;
+    }
+    ::close(fd);
+    if (reply.empty()) return false;
+
+    auto nl = reply.find('\n');
+    if (nl != std::string::npos) {
+        reply.resize(nl);
+    }
+    while (!reply.empty() && reply.back() == '\r') {
         reply.pop_back();
     }
-    if (out_raw) *out_raw = reply;
     if (reply.rfind("ATTEST_REPORT ", 0) != 0) {
         return false;
     }
 
     std::string flags_s = parse_kv_str(reply, "flags");
     std::string kmac_s = parse_kv_str(reply, "kmac");
-    if (flags_s.empty() || kmac_s.empty()) {
+    if (!parse_u64_strict(flags_s, out_flags) || !parse_u64_strict(kmac_s, out_kmac)) {
         return false;
     }
-    *out_flags = std::strtoull(flags_s.c_str(), nullptr, 0);
-    *out_kmac = std::strtoull(kmac_s.c_str(), nullptr, 0);
     return true;
 }
 
@@ -251,18 +334,23 @@ bool enforce_runtime_guard(bool verbose) {
 }
 
 bool perform_remote_attestation(aegis::TcpClient& client, const std::string& daemon_sock) {
-    client.send_line("CHALLENGE");
+    try {
+        client.send_line("CHALLENGE");
+    } catch (const std::exception& ex) {
+        std::cerr << "[ATTEST] Failed to send CHALLENGE: " << ex.what() << "\n";
+        return false;
+    }
     auto ch_line = client.recv_line();
     if (!ch_line) {
         std::cerr << "[ATTEST] Failed to receive CHALLENGE from server.\n";
         return false;
     }
     std::string nonce_s = parse_kv_str(*ch_line, "NONCE");
-    if (nonce_s.empty()) {
+    uint64_t nonce = 0;
+    if (!parse_u64_strict(nonce_s, &nonce)) {
         std::cerr << "[ATTEST] Invalid server challenge: " << *ch_line << "\n";
         return false;
     }
-    uint64_t nonce = std::strtoull(nonce_s.c_str(), nullptr, 0);
 
     uint32_t guard_flags = 0;
     uint8_t text_hash[32] = {0};
@@ -281,9 +369,8 @@ bool perform_remote_attestation(aegis::TcpClient& client, const std::string& dae
 
     uint64_t kernel_flags = 0;
     uint64_t kernel_mac = 0;
-    std::string daemon_raw;
     bool daemon_ok = query_daemon_attest_report(
-        daemon_sock, ::getpid(), nonce, &kernel_flags, &kernel_mac, &daemon_raw);
+        daemon_sock, ::getpid(), nonce, &kernel_flags, &kernel_mac);
     if (!daemon_ok) {
         std::cout << "[ATTEST] Kernel daemon unreachable at " << daemon_sock
                   << " (sending unverified telemetry to server).\n";
@@ -291,8 +378,7 @@ bool perform_remote_attestation(aegis::TcpClient& client, const std::string& dae
 
     uint64_t combined_flags = (kernel_flags & ~0xFF00ULL) | (static_cast<uint64_t>(guard_flags & 0xFFu) << 8);
     uint64_t h0 = 0, h1 = 0;
-    std::memcpy(&h0, text_hash, sizeof(h0));
-    std::memcpy(&h1, text_hash + 8, sizeof(h1));
+    fold_sha256_to_words(text_hash, &h0, &h1);
 
     uint64_t vm_mac = 0;
 #ifdef AEGIS_ENABLE_BYTECODE_VM
@@ -308,10 +394,17 @@ bool perform_remote_attestation(aegis::TcpClient& client, const std::string& dae
                   static_cast<unsigned long long>(combined_flags),
                   static_cast<unsigned long long>(vm_mac),
                   static_cast<unsigned long long>(kernel_mac));
-    client.send_line(req);
+    try {
+        client.send_line(req);
+    } catch (const std::exception& ex) {
+        std::cerr << "[ATTEST] Failed to send ATTEST: " << ex.what() << "\n";
+        g_player_state.is_verified = 0;
+        return false;
+    }
     auto resp = client.recv_line();
     if (!resp) {
         std::cerr << "[ATTEST] Server closed connection during ATTEST.\n";
+        g_player_state.is_verified = 0;
         return false;
     }
     std::cout << "[SERVER] " << *resp << "\n";
@@ -346,9 +439,19 @@ int main(int argc, char** argv) {
         if (arg == "--host" && i + 1 < argc) {
             host = argv[++i];
         } else if (arg == "--port" && i + 1 < argc) {
-            port = static_cast<uint16_t>(std::stoi(argv[++i]));
+            try {
+                int parsed_port = std::stoi(argv[++i]);
+                if (parsed_port < 1 || parsed_port > 65535) {
+                    std::cerr << "[client] Invalid port (must be 1..65535).\n";
+                    return 1;
+                }
+                port = static_cast<uint16_t>(parsed_port);
+            } catch (...) {
+                std::cerr << "[client] Invalid --port value.\n";
+                return 1;
+            }
         } else if (arg == "--player" && i + 1 < argc) {
-            player = argv[++i];
+            player = sanitize_token(argv[++i]);
         } else if (arg == "--daemon-sock" && i + 1 < argc) {
             daemon_sock = argv[++i];
         } else if (arg == "--attest") {
@@ -381,17 +484,20 @@ int main(int argc, char** argv) {
                 return 42;
             }
 #ifdef AEGIS_ENABLE_BYTECODE_VM
-            uint64_t nonce = std::strtoull(argv[++i], nullptr, 0);
+            uint64_t nonce = 0;
+            if (!parse_u64_strict(argv[++i], &nonce)) {
+                std::cerr << "[client] Invalid --vm-token nonce.\n";
+                return 1;
+            }
             uint8_t hash[32] = {0};
             uint64_t flags = 0;
 #ifdef AEGIS_ENABLE_RUNTIME_GUARD
             if (aegis_guard_get_text_hash(hash) != 0) {
-                flags = 1;
+                flags = static_cast<uint64_t>(AEGIS_TAMPER_TEXT_HASH) << 8;
             }
 #endif
             uint64_t h0 = 0, h1 = 0;
-            std::memcpy(&h0, hash, sizeof(h0));
-            std::memcpy(&h1, hash + 8, sizeof(h1));
+            fold_sha256_to_words(hash, &h0, &h1);
             uint64_t tok = aegis_vm_compute_token(nonce, h0, h1, flags);
             std::printf("VM_SEED=0x%08x NONCE=0x%016llx TOKEN=0x%016llx\n",
                         aegis_vm_get_build_seed(),
@@ -443,10 +549,18 @@ int main(int argc, char** argv) {
 
     if (auto banner = client.recv_line()) {
         std::cout << "[SERVER] " << *banner << "\n";
+    } else {
+        std::cerr << "[client] Server closed connection before banner.\n";
+        return 1;
     }
 
     bool server_requires_attest = false;
-    client.send_line("HELLO " + player);
+    try {
+        client.send_line("HELLO " + player);
+    } catch (const std::exception& ex) {
+        std::cerr << "[client] Failed to send HELLO: " << ex.what() << "\n";
+        return 1;
+    }
     if (auto welcome = client.recv_line()) {
         std::cout << "[SERVER] " << *welcome << "\n";
         g_player_state.session_id = static_cast<uint32_t>(parse_kv_int(*welcome, "SESSION", 0));
@@ -455,6 +569,9 @@ int main(int argc, char** argv) {
         g_player_state.score      = parse_kv_int(*welcome, "SCORE", 0);
         g_player_state.is_verified = parse_kv_int(*welcome, "VERIFIED", 1);
         server_requires_attest = (parse_kv_int(*welcome, "ATTEST_REQUIRED", 0) == 1);
+    } else {
+        std::cerr << "[client] Server closed connection after HELLO.\n";
+        return 1;
     }
 
     if (show_info_on_start) {
@@ -508,15 +625,21 @@ int main(int argc, char** argv) {
 #ifdef AEGIS_ENABLE_BYTECODE_VM
             std::string nonce_str;
             iss >> nonce_str;
-            uint64_t nonce = nonce_str.empty() ? 0x12345678ULL : std::strtoull(nonce_str.c_str(), nullptr, 0);
+            uint64_t nonce = 0x12345678ULL;
+            if (!nonce_str.empty() && !parse_u64_strict(nonce_str, &nonce)) {
+                std::cout << "[AEGIS-VM] Invalid nonce.\n";
+                continue;
+            }
             uint8_t hash[32] = {0};
+            uint64_t flags = 0;
 #ifdef AEGIS_ENABLE_RUNTIME_GUARD
-            aegis_guard_get_text_hash(hash);
+            if (aegis_guard_get_text_hash(hash) != 0) {
+                flags = static_cast<uint64_t>(AEGIS_TAMPER_TEXT_HASH) << 8;
+            }
 #endif
             uint64_t h0 = 0, h1 = 0;
-            std::memcpy(&h0, hash, sizeof(h0));
-            std::memcpy(&h1, hash + 8, sizeof(h1));
-            uint64_t tok = aegis_vm_compute_token(nonce, h0, h1, 0);
+            fold_sha256_to_words(hash, &h0, &h1);
+            uint64_t tok = aegis_vm_compute_token(nonce, h0, h1, flags);
             std::printf("[AEGIS-VM] seed=0x%08x nonce=0x%016llx token=0x%016llx\n",
                         aegis_vm_get_build_seed(),
                         static_cast<unsigned long long>(nonce),
@@ -525,10 +648,21 @@ int main(int argc, char** argv) {
             std::cout << "[AEGIS-VM] Disabled in baseline build.\n";
 #endif
         } else if (cmd == "status") {
+            if (!enforce_runtime_guard(false)) {
+                return 42;
+            }
             print_local_state();
-            client.send_line("STATUS");
+            try {
+                client.send_line("STATUS");
+            } catch (const std::exception& ex) {
+                std::cerr << "[client] Connection lost: " << ex.what() << "\n";
+                break;
+            }
             if (auto resp = client.recv_line()) {
                 std::cout << "[SERVER] " << *resp << "\n";
+            } else {
+                std::cerr << "[client] Server closed connection.\n";
+                break;
             }
         } else if (cmd == "shoot") {
             if (!enforce_runtime_guard(false)) {
@@ -542,39 +676,72 @@ int main(int argc, char** argv) {
             std::ostringstream req;
             req << "SHOOT " << st->player_hp << " " << st->ammo
                 << " " << st->score << " " << st->is_verified;
-            client.send_line(req.str());
+            try {
+                client.send_line(req.str());
+            } catch (const std::exception& ex) {
+                std::cerr << "[client] Connection lost: " << ex.what() << "\n";
+                break;
+            }
             if (auto resp = client.recv_line()) {
                 std::cout << "[SERVER] " << *resp << "\n";
                 if (resp->rfind("OK ", 0) == 0) {
                     // Only decrement local state relative to action so tampered values stay noticeable
                     // unless explicitly reset, showing both local vs server view clearly.
-                    g_player_state.ammo -= 1;
-                    g_player_state.score += 25;
-                    g_player_state.player_hp = std::max(0, g_player_state.player_hp - 15);
+                    g_player_state.ammo = saturating_add_i32(g_player_state.ammo, -1);
+                    g_player_state.score = saturating_add_i32(g_player_state.score, 25);
+                    g_player_state.player_hp = std::max(0, saturating_add_i32(g_player_state.player_hp, -15));
                 }
+            } else {
+                std::cerr << "[client] Server closed connection.\n";
+                break;
             }
             print_local_state();
         } else if (cmd == "reload") {
-            client.send_line("RELOAD");
+            if (!enforce_runtime_guard(false)) {
+                return 42;
+            }
+            try {
+                client.send_line("RELOAD");
+            } catch (const std::exception& ex) {
+                std::cerr << "[client] Connection lost: " << ex.what() << "\n";
+                break;
+            }
             if (auto resp = client.recv_line()) {
                 std::cout << "[SERVER] " << *resp << "\n";
                 if (resp->rfind("OK ", 0) == 0) {
                     g_player_state.ammo = 10;
                 }
+            } else {
+                std::cerr << "[client] Server closed connection.\n";
+                break;
             }
         } else if (cmd == "heal") {
-            client.send_line("HEAL");
+            if (!enforce_runtime_guard(false)) {
+                return 42;
+            }
+            try {
+                client.send_line("HEAL");
+            } catch (const std::exception& ex) {
+                std::cerr << "[client] Connection lost: " << ex.what() << "\n";
+                break;
+            }
             if (auto resp = client.recv_line()) {
                 std::cout << "[SERVER] " << *resp << "\n";
                 if (resp->rfind("OK ", 0) == 0) {
-                    g_player_state.player_hp = std::min(100, g_player_state.player_hp + 20);
+                    g_player_state.player_hp = std::min(100, saturating_add_i32(g_player_state.player_hp, 20));
                 }
+            } else {
+                std::cerr << "[client] Server closed connection.\n";
+                break;
             }
         } else if (cmd == "move") {
+            if (!enforce_runtime_guard(false)) {
+                return 42;
+            }
             int dx = 0, dy = 0;
             iss >> dx >> dy;
-            g_player_state.pos_x += dx;
-            g_player_state.pos_y += dy;
+            g_player_state.pos_x = saturating_add_i32(g_player_state.pos_x, dx);
+            g_player_state.pos_y = saturating_add_i32(g_player_state.pos_y, dy);
             print_local_state();
         } else if (cmd == "unlock") {
             if (!enforce_runtime_guard(false)) {
@@ -584,26 +751,48 @@ int main(int argc, char** argv) {
             iss >> key;
             if (verify_license_key(key.c_str()) == 1) {
                 std::cout << "[LOCAL] verify_license_key() PASSED! Requesting VIP bonus...\n";
-                client.send_line("CLAIM_BONUS " + key);
+                try {
+                    client.send_line("CLAIM_BONUS " + sanitize_token(key));
+                } catch (const std::exception& ex) {
+                    std::cerr << "[client] Connection lost: " << ex.what() << "\n";
+                    break;
+                }
                 if (auto resp = client.recv_line()) {
                     std::cout << "[SERVER] " << *resp << "\n";
                     if (resp->rfind("OK ", 0) == 0) {
                         g_player_state.vip_unlocked = 1;
-                        g_player_state.score += 500;
+                        g_player_state.score = saturating_add_i32(g_player_state.score, 500);
                     }
+                } else {
+                    std::cerr << "[client] Server closed connection.\n";
+                    break;
                 }
             } else {
                 std::cout << "[LOCAL] verify_license_key() FAILED — access denied.\n";
             }
         } else if (cmd == "ping") {
-            client.send_line("PING");
+            if (!enforce_runtime_guard(false)) {
+                return 42;
+            }
+            try {
+                client.send_line("PING");
+            } catch (const std::exception& ex) {
+                std::cerr << "[client] Connection lost: " << ex.what() << "\n";
+                break;
+            }
             if (auto resp = client.recv_line()) {
                 std::cout << "[SERVER] " << *resp << "\n";
+            } else {
+                std::cerr << "[client] Server closed connection.\n";
+                break;
             }
         } else if (cmd == "quit" || cmd == "exit") {
-            client.send_line("QUIT");
-            if (auto resp = client.recv_line()) {
-                std::cout << "[SERVER] " << *resp << "\n";
+            try {
+                client.send_line("QUIT");
+                if (auto resp = client.recv_line()) {
+                    std::cout << "[SERVER] " << *resp << "\n";
+                }
+            } catch (...) {
             }
             break;
         } else {

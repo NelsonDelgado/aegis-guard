@@ -16,6 +16,7 @@
 // Seed control:
 //   Set AEGIS_OBF_SEED=<uint32> for deterministic builds, or omit for random per-build keys.
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Constants.h"
@@ -31,6 +32,7 @@
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/Utils/Local.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <random>
@@ -51,9 +53,11 @@ uint32_t getObfuscationSeed() {
     return rd();
 }
 
-// Discover all functions annotated with __attribute__((annotate("aegis_protect"))).
-SmallPtrSet<Function *, 16> collectProtectedFunctions(Module &M) {
-    SmallPtrSet<Function *, 16> Targets;
+// Discover all functions annotated with __attribute__((annotate("aegis_protect")))
+// in deterministic order (sorted by symbol name) so AEGIS_OBF_SEED is reproducible.
+SmallVector<Function *, 16> collectProtectedFunctions(Module &M) {
+    SmallPtrSet<Function *, 16> Seen;
+    SmallVector<Function *, 16> Targets;
     GlobalVariable *Ann = M.getNamedGlobal("llvm.global.annotations");
     if (!Ann || !Ann->hasInitializer()) {
         return Targets;
@@ -81,10 +85,15 @@ SmallPtrSet<Function *, 16> collectProtectedFunctions(Module &M) {
             continue;
         }
 
-        if (CDA->getAsCString() == "aegis_protect") {
-            Targets.insert(Fn);
+        if (CDA->getAsCString() == "aegis_protect" && Seen.insert(Fn).second) {
+            Targets.push_back(Fn);
         }
     }
+
+    std::sort(Targets.begin(), Targets.end(),
+              [](const Function *A, const Function *B) {
+                  return A->getName() < B->getName();
+              });
     return Targets;
 }
 
@@ -172,7 +181,7 @@ bool isEncryptableStringGV(const GlobalVariable *GV) {
 }
 
 unsigned encryptStringsInProtectedFunctions(Module &M,
-                                            const SmallPtrSetImpl<Function *> &Targets,
+                                            ArrayRef<Function *> Targets,
                                             std::mt19937 &Rng) {
     LLVMContext &Ctx = M.getContext();
     Type *I8Ty  = Type::getInt8Ty(Ctx);
@@ -182,7 +191,8 @@ unsigned encryptStringsInProtectedFunctions(Module &M,
     SmallPtrSet<GlobalVariable *, 16> CandidateGVs;
 
     for (Function *F : Targets) {
-        std::unordered_map<GlobalVariable *, SmallVector<Use *, 4>> UsesByGV;
+        DenseMap<GlobalVariable *, SmallVector<Use *, 4>> UsesByGV;
+        SmallVector<GlobalVariable *, 8> OrderedGVs;
 
         for (BasicBlock &BB : *F) {
             for (Instruction &I : BB) {
@@ -193,26 +203,32 @@ unsigned encryptStringsInProtectedFunctions(Module &M,
                         continue;
                     }
                     // Only rewrite direct uses of the string global (or zero-offset GEP)
-                    if (Op == GV) {
-                        UsesByGV[GV].push_back(&U);
-                    } else if (auto *CE = dyn_cast<ConstantExpr>(Op)) {
-                        if (CE->stripPointerCasts() == GV) {
-                            UsesByGV[GV].push_back(&U);
+                    bool IsDirect = (Op == GV);
+                    if (!IsDirect) {
+                        if (auto *CE = dyn_cast<ConstantExpr>(Op)) {
+                            IsDirect = (CE->stripPointerCasts() == GV);
                         }
+                    }
+                    if (IsDirect) {
+                        auto &Vec = UsesByGV[GV];
+                        if (Vec.empty()) {
+                            OrderedGVs.push_back(GV);
+                        }
+                        Vec.push_back(&U);
                     }
                 }
             }
         }
 
-        if (UsesByGV.empty()) {
+        if (OrderedGVs.empty()) {
             continue;
         }
 
         Function *DecryptFn = getOrCreateDecryptHelper(M);
         IRBuilder<> EntryB(&F->getEntryBlock(), F->getEntryBlock().getFirstInsertionPt());
 
-        for (auto &KV : UsesByGV) {
-            GlobalVariable *OrigGV = KV.first;
+        for (GlobalVariable *OrigGV : OrderedGVs) {
+            auto &Uses = UsesByGV[OrigGV];
             auto *CDA = cast<ConstantDataArray>(OrigGV->getInitializer());
             StringRef Bytes = CDA->getAsString(); // includes null terminator
             size_t N = Bytes.size();
@@ -243,7 +259,7 @@ unsigned encryptStringsInProtectedFunctions(Module &M,
                 ConstantInt::get(I8Ty, KStep)
             });
 
-            for (Use *U : KV.second) {
+            for (Use *U : Uses) {
                 U->set(StackBuf);
             }
 
@@ -289,35 +305,45 @@ Value *emitOpaqueAlwaysTrue(IRBuilder<> &B, GlobalVariable *OpaqueSeed) {
 }
 
 // Demote PHIs and cross-block SSA values defined in flattened blocks to stack slots.
+// Must run in two passes so LoadInsts created by DemotePHIToStack that escape their
+// defining block are also demoted before the switch dispatcher breaks dominance.
 void fixStackAfterFlattening(Function &F, const SmallVectorImpl<BasicBlock *> &OrigBBs) {
-    SmallVector<PHINode *, 32> Phis;
-    SmallVector<Instruction *, 64> Regs;
-
     BasicBlock *EntryBB = &F.getEntryBlock();
 
+    SmallVector<PHINode *, 32> Phis;
     for (BasicBlock *BB : OrigBBs) {
         for (Instruction &I : *BB) {
             if (auto *PN = dyn_cast<PHINode>(&I)) {
                 Phis.push_back(PN);
-            } else if (!isa<AllocaInst>(&I) && !I.getType()->isVoidTy()) {
-                bool EscapesBB = false;
-                for (User *U : I.users()) {
-                    if (auto *UI = dyn_cast<Instruction>(U)) {
-                        if (UI->getParent() != BB) {
-                            EscapesBB = true;
-                            break;
-                        }
-                    }
-                }
-                if (EscapesBB) {
-                    Regs.push_back(&I);
-                }
             }
         }
     }
-
     for (PHINode *PN : Phis) {
         DemotePHIToStack(PN, EntryBB->getTerminator());
+    }
+
+    SmallVector<Instruction *, 64> Regs;
+    for (BasicBlock *BB : OrigBBs) {
+        for (Instruction &I : *BB) {
+            if (I.getType()->isVoidTy()) {
+                continue;
+            }
+            if (isa<AllocaInst>(&I) && I.getParent() == EntryBB) {
+                continue;
+            }
+            bool EscapesBB = false;
+            for (User *U : I.users()) {
+                if (auto *UI = dyn_cast<Instruction>(U)) {
+                    if (UI->getParent() != BB) {
+                        EscapesBB = true;
+                        break;
+                    }
+                }
+            }
+            if (EscapesBB) {
+                Regs.push_back(&I);
+            }
+        }
     }
     for (Instruction *I : Regs) {
         DemoteRegToStack(*I, false, EntryBB->getTerminator());
@@ -356,17 +382,21 @@ bool flattenFunction(Function &F, Module &M, std::mt19937 &Rng) {
     BasicBlock *EntryBB = OrigBBs.front();
     OrigBBs.erase(OrigBBs.begin());
 
-    // If entry ends with a conditional branch (or return), split right before its terminator
-    // so entry only holds allocas, init code, and switchVar setup.
-    if (auto *EntryBr = dyn_cast<BranchInst>(EntryBB->getTerminator())) {
-        if (EntryBr->isConditional()) {
-            BasicBlock *SplitBB = EntryBB->splitBasicBlock(EntryBr, "cff.entry.split");
-            OrigBBs.insert(OrigBBs.begin(), SplitBB);
-        }
+    auto *EntryBr = dyn_cast<BranchInst>(EntryBB->getTerminator());
+    if (!EntryBr) {
+        return false;
     }
 
-    if (OrigBBs.size() < 2) {
+    const size_t FinalBlockCount = OrigBBs.size() + (EntryBr->isConditional() ? 1 : 0);
+    if (FinalBlockCount < 2) {
         return false;
+    }
+
+    // If entry ends with a conditional branch, split right before its terminator
+    // so entry only holds allocas, init code, and switchVar setup.
+    if (EntryBr->isConditional()) {
+        BasicBlock *SplitBB = EntryBB->splitBasicBlock(EntryBr, "cff.entry.split");
+        OrigBBs.insert(OrigBBs.begin(), SplitBB);
     }
 
     // Assign each original block a unique randomized 32-bit state ID

@@ -11,7 +11,6 @@ import argparse
 import os
 import random
 import struct
-import sys
 
 OPCODES = [
     "NOP",
@@ -335,7 +334,11 @@ def main():
     # Shared session secret for Phase 2/5 token generation (fixed per protocol unless overridden)
     session_secret = 0x7A3E91C4D5B208F1
 
-    lic_raw = build_verify_license_program(opmap, args.license_key.encode("utf-8"))
+    key_bytes = args.license_key.encode("utf-8")
+    if not (1 <= len(key_bytes) <= 64):
+        parser.error("--license-key must be between 1 and 64 UTF-8 bytes (VM interpreter limit)")
+
+    lic_raw = build_verify_license_program(opmap, key_bytes)
     tok_raw = build_attestation_token_program(opmap, session_secret)
 
     lic_enc = mask_bytecode(lic_raw, lic_k0, lic_kstep)

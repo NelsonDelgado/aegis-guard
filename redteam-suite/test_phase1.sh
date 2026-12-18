@@ -13,12 +13,25 @@ cd "${ROOT_DIR}"
 SERVER_BIN="./target-app/server/target/debug/aegis-server"
 BASELINE_BIN="./target-app/client/aegis-client-baseline"
 PROTECTED_BIN="./target-app/client/aegis-client"
-PATCHED_BIN="./target-app/client/aegis-client.patched"
 ELF_PATCHER="./redteam-suite/elf-patcher/elf-patcher"
 HOOK_SO="./redteam-suite/ld-preload-hook/libhook.so"
 
 TMP_DIR="$(mktemp -d /tmp/aegis-phase1.XXXXXX)"
+PATCHED_BIN="${TMP_DIR}/aegis-client.patched"
 SERVER_PID=""
+
+wait_for_log() {
+  local pattern="$1" file="$2" retries="${3:-30}" label="${4:-process}"
+  for _ in $(seq 1 "${retries}"); do
+    if grep -q "${pattern}" "${file}" 2>/dev/null; then
+      return 0
+    fi
+    sleep 0.1
+  done
+  echo "[FAIL] Timed out waiting for ${label}:" >&2
+  cat "${file}" 2>/dev/null >&2 || true
+  exit 1
+}
 
 cleanup() {
   if [ -n "${SERVER_PID}" ] && kill -0 "${SERVER_PID}" 2>/dev/null; then
@@ -70,12 +83,7 @@ echo "----------------------------------------------------------------"
 PORT=17778
 AEGIS_BIND="127.0.0.1:${PORT}" "${SERVER_BIN}" > "${TMP_DIR}/server.log" 2>&1 &
 SERVER_PID=$!
-for _ in $(seq 1 30); do
-  if grep -q "listening on" "${TMP_DIR}/server.log" 2>/dev/null; then
-    break
-  fi
-  sleep 0.1
-done
+wait_for_log "listening on" "${TMP_DIR}/server.log" 30 "aegis-server"
 
 echo "3a) Confirming libhook.so intercepts send() on UNPROTECTED baseline..."
 BASE_HOOK_OUT="$(printf "ping\nquit\n" | LD_PRELOAD="${HOOK_SO}" "${BASELINE_BIN}" --host 127.0.0.1 --port "${PORT}" --player hooktest 2>&1)"
@@ -112,7 +120,7 @@ echo ""
 echo "[TEST 4/4] GDB Debugger + Software Breakpoint (0xCC) Detection"
 echo "----------------------------------------------------------------"
 set +e
-GDB_OUT="$(gdb -q -batch \
+GDB_OUT="$(gdb -nx -q -batch \
   -ex "set pagination off" \
   -ex "break verify_license_key" \
   -ex "run --check-license AEGIS-PRO-2026" \

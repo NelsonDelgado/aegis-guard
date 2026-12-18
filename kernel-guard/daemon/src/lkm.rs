@@ -48,6 +48,7 @@ const IOC_WRITE: c_ulong = 1;
 const AEGIS_IOCTL_MAGIC: c_ulong = b'A' as c_ulong;
 
 const fn ioc(dir: c_ulong, magic: c_ulong, nr: c_ulong, size: usize) -> c_ulong {
+    assert!(size <= 0x3FFF, "ioctl payload exceeds 14-bit Linux _IOC_SIZEBITS limit");
     (dir << 30) | ((size as c_ulong) << 16) | (magic << 8) | nr
 }
 
@@ -129,7 +130,7 @@ pub fn format_anomaly_flags(flags: u32) -> String {
 }
 
 pub fn query_lkm_version() -> io::Result<u32> {
-    let file = OpenOptions::new().read(true).write(true).open(AEGIS_DEV_PATH)?;
+    let file = OpenOptions::new().read(true).open(AEGIS_DEV_PATH)?;
     let mut ver: u32 = 0;
     let rc = unsafe { ioctl(file.as_raw_fd(), AEGIS_IOC_VERSION, &mut ver as *mut u32) };
     if rc < 0 {
@@ -153,4 +154,39 @@ pub fn scan_pid_vmas(pid: u32) -> io::Result<Box<AegisVmaScanReq>> {
         return Err(io::Error::last_os_error());
     }
     Ok(req)
+}
+
+pub enum AttestLkmResult {
+    Unloaded,
+    Scanned(Box<AegisVmaScanReq>),
+    ScanError(io::Error),
+}
+
+/// Atomically open /dev/aegis once, confirm the LKM ABI version, and scan the
+/// target PID's Maple Tree VMAs on the same file descriptor (avoids TOCTOU).
+pub fn attest_scan_pid_vmas(pid: u32) -> AttestLkmResult {
+    let file = match OpenOptions::new().read(true).write(true).open(AEGIS_DEV_PATH) {
+        Ok(f) => f,
+        Err(_) => return AttestLkmResult::Unloaded,
+    };
+
+    let mut ver: u32 = 0;
+    let ver_rc = unsafe { ioctl(file.as_raw_fd(), AEGIS_IOC_VERSION, &mut ver as *mut u32) };
+    if ver_rc < 0 {
+        return AttestLkmResult::Unloaded;
+    }
+
+    let mut req = Box::new(AegisVmaScanReq::default());
+    req.pid = pid;
+    let scan_rc = unsafe {
+        ioctl(
+            file.as_raw_fd(),
+            AEGIS_IOC_SCAN_VMA,
+            req.as_mut() as *mut AegisVmaScanReq,
+        )
+    };
+    if scan_rc < 0 {
+        return AttestLkmResult::ScanError(io::Error::last_os_error());
+    }
+    AttestLkmResult::Scanned(req)
 }

@@ -19,7 +19,7 @@
 
 #define PLAYER_STATE_MAGIC 0x54535F5349474541ULL /* "AEGIS_ST" little-endian */
 
-typedef struct {
+typedef struct __attribute__((aligned(64))) {
     uint64_t magic;
     int32_t  player_hp;
     int32_t  ammo;
@@ -148,7 +148,7 @@ int main(int argc, char **argv) {
         if (n < 3) continue;
 
         /* Only scan readable+writable private mappings (e.g., .data, .bss, [heap]) */
-        if (perms[0] != 'r' || perms[1] != 'w') continue;
+        if (perms[0] != 'r' || perms[1] != 'w' || perms[3] != 'p') continue;
         if (strstr(pathname, "[vvar]") || strstr(pathname, "[vdso]") || strstr(pathname, "[vsyscall]")) {
             continue;
         }
@@ -158,7 +158,7 @@ int main(int argc, char **argv) {
         for (uint64_t addr = start; addr < end && found_addr == 0; addr += chunk_size) {
             size_t to_read = (size_t)((end - addr) < chunk_size ? (end - addr) : chunk_size);
             ssize_t got = read_remote(pid, mem_fd, addr, buf, to_read, use_vm_rw);
-            if (got <= 0) {
+            if (got < 0) {
                 if (use_vm_rw && errno == EPERM) {
                     fprintf(stderr, "[mem-reader] process_vm_readv blocked: %s (errno=%d)\n",
                             strerror(errno), errno);
@@ -166,6 +166,9 @@ int main(int argc, char **argv) {
                     fclose(maps);
                     return 3;
                 }
+                break;
+            }
+            if (got == 0) {
                 break;
             }
 

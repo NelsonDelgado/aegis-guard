@@ -43,6 +43,7 @@ HARNESS_BIN     := redteam-suite/shellcode-injector/shellcode-injector
 DUMMY_SO        := redteam-suite/shellcode-injector/libdummy_untrusted.so
 
 BTF_OFFSETS_RS  := kernel-guard/ebpf-lsm/src/btf_offsets.rs
+BTF_VMLINUX     := $(wildcard /sys/kernel/btf/vmlinux)
 EBPF_MANIFEST   := kernel-guard/ebpf-lsm/Cargo.toml
 EBPF_OBJ        := kernel-guard/ebpf-lsm/target/bpfel-unknown-none/release/aegis-ebpf
 DAEMON_MANIFEST := kernel-guard/daemon/Cargo.toml
@@ -69,7 +70,7 @@ help:
 	@echo "    make vm-delete     Delete Lima VM '$(VM_NAME)'"
 	@echo ""
 	@echo "  [Linux Guest — Build & Run]"
-	@echo "    make build         Build full Phase 0–4 stack (LLVM pass, Bytecode VM, runtime-guard, eBPF LSM, LKM, daemon, target-app, Red Team)"
+	@echo "    make build         Build full Phase 0–5 stack (LLVM pass, Bytecode VM, runtime-guard, eBPF LSM, LKM, daemon, target-app, Red Team)"
 	@echo "    make run-server    Run authoritative Rust TCP server on 127.0.0.1:7777"
 	@echo "    make run-client    Run protected C++20 terminal client connecting to 127.0.0.1:7777"
 	@echo "    make run-daemon    Run privileged Ring-0 eBPF LSM daemon (requires sudo)"
@@ -90,7 +91,7 @@ vm-start:
 	@if $(LIMACTL) list -q | grep -qx "$(VM_NAME)"; then \
 		$(LIMACTL) start "$(VM_NAME)"; \
 	else \
-		$(LIMACTL) start --tty=false --name="$(VM_NAME)" --set='.mounts[0].location="$(CURDIR)"' lab/lima.yaml; \
+		$(LIMACTL) start --tty=false --name="$(VM_NAME)" "--set=.mounts[0].location=\"$(CURDIR)\"" lab/lima.yaml; \
 	fi
 
 vm-stop:
@@ -111,7 +112,7 @@ vm-delete:
 	$(LIMACTL) delete -f "$(VM_NAME)"
 
 # ---------------------------------------------------------------------------
-# Linux Guest build targets (Phase 0 + Phase 1 + Phase 2 + Phase 3)
+# Linux Guest build targets (Phases 0–5)
 # ---------------------------------------------------------------------------
 build: build-runtime-guard build-llvm-pass build-bytecode-vm build-client-baseline build-client build-server build-redteam build-kernel-guard
 
@@ -121,14 +122,14 @@ build-runtime-guard: $(GUARD_LIB) $(GUARD_STAMP)
 $(GUARD_DIR)/src/sha256.o: $(GUARD_DIR)/src/sha256.c $(GUARD_DIR)/src/sha256.h
 	$(CC) $(CFLAGS) -I $(GUARD_DIR)/include -c $(GUARD_DIR)/src/sha256.c -o $@
 
-$(GUARD_DIR)/src/runtime_guard.o: $(GUARD_DIR)/src/runtime_guard.c $(GUARD_DIR)/include/aegis_guard.h $(GUARD_DIR)/src/sha256.h
+$(GUARD_DIR)/src/runtime_guard.o: $(GUARD_DIR)/src/runtime_guard.c $(GUARD_DIR)/include/aegis_guard.h $(GUARD_DIR)/src/sha256.h $(GUARD_DIR)/src/stamp_internal.h
 	$(CC) $(CFLAGS) -I $(GUARD_DIR)/include -c $(GUARD_DIR)/src/runtime_guard.c -o $@
 
 $(GUARD_LIB): $(GUARD_OBJS)
 	@echo "[build] Archiving $(GUARD_LIB)..."
 	$(AR) rcs $@ $^
 
-$(GUARD_STAMP): $(GUARD_DIR)/tools/aegis_stamp.c $(GUARD_DIR)/src/sha256.c $(GUARD_DIR)/src/sha256.h
+$(GUARD_STAMP): $(GUARD_DIR)/tools/aegis_stamp.c $(GUARD_DIR)/src/sha256.c $(GUARD_DIR)/src/sha256.h $(GUARD_DIR)/src/stamp_internal.h
 	@echo "[build] Compiling $(GUARD_STAMP)..."
 	$(CC) $(CFLAGS) $(GUARD_DIR)/tools/aegis_stamp.c $(GUARD_DIR)/src/sha256.c -o $@
 
@@ -210,7 +211,7 @@ $(LKM_KO): $(LKM_DIR)/src/aegis_lkm.c $(LKM_DIR)/include/aegis_lkm_uapi.h $(LKM_
 	@echo "[build] Compiling Phase 4 Linux Kernel Module ($(LKM_KO))..."
 	$(MAKE) -C $(LKM_DIR)
 
-$(BTF_OFFSETS_RS): kernel-guard/scripts/gen_btf_offsets.sh
+$(BTF_OFFSETS_RS): kernel-guard/scripts/gen_btf_offsets.sh $(BTF_VMLINUX)
 	@echo "[build] Generating kernel BTF struct offsets ($(BTF_OFFSETS_RS))..."
 	bash kernel-guard/scripts/gen_btf_offsets.sh $@
 
@@ -223,7 +224,7 @@ build-ebpf: $(BTF_OFFSETS_RS)
 		--release
 
 build-daemon:
-	@echo "[build] Compiling Phase 3 userspace Rust daemon (aegis-daemon)..."
+	@echo "[build] Compiling Phase 3-5 userspace Rust daemon (aegis-daemon)..."
 	$(CARGO) build --manifest-path $(DAEMON_MANIFEST)
 
 run-server: build-server
@@ -233,7 +234,7 @@ run-client: build-client
 	./$(CLIENT_BIN)
 
 run-daemon: build-kernel-guard
-	sudo ./$(DAEMON_BIN) --ebpf $(EBPF_OBJ)
+	sudo -E ./$(DAEMON_BIN) --ebpf $(EBPF_OBJ)
 
 test-phase0: build-client-baseline build-server build-redteam
 	bash redteam-suite/test_phase0.sh
@@ -266,9 +267,11 @@ endif
 clean:
 	rm -f $(GUARD_OBJS) $(GUARD_LIB) $(GUARD_STAMP) \
 	      $(LLVM_PASS_SO) $(VM_GEN_HDR) $(VM_OBJ) $(VM_LIB) \
+	      $(BTF_OFFSETS_RS) \
 	      $(CLIENT_BASELINE) $(CLIENT_BASELINE).patched \
 	      $(CLIENT_BIN) $(CLIENT_BIN).patched \
 	      $(MEM_READER_BIN) $(ELF_PATCHER_BIN) $(HOOK_SO) $(HARNESS_BIN) $(DUMMY_SO)
+	rm -rf $(VM_DIR)/tools/__pycache__
 	$(MAKE) -C $(LKM_DIR) clean 2>/dev/null || true
 	$(CARGO) clean --manifest-path $(SERVER_MANIFEST) 2>/dev/null || true
 	$(CARGO) clean --manifest-path $(EBPF_MANIFEST) 2>/dev/null || true

@@ -1,13 +1,16 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs::File;
 use std::io::Read;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
+
+const MAX_TCP_LINE_BYTES: usize = 4096;
+const MAX_USED_NONCES_PER_SESSION: usize = 1024;
 
 const VM_SESSION_SECRET: u64 = 0x7A3E_91C4_D5B2_08F1;
 const DEFAULT_DAEMON_ATTEST_KEY: u64 = 0xD4E8_A19C_73F2_506B;
@@ -87,8 +90,12 @@ fn parse_sha256_hex_words(hex_str: &str) -> Option<(String, u64, u64)> {
     for i in 0..32 {
         bytes[i] = u8::from_str_radix(&trimmed[i * 2..i * 2 + 2], 16).ok()?;
     }
-    let h0 = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
-    let h1 = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+    let w0 = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
+    let w1 = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+    let w2 = u64::from_le_bytes(bytes[16..24].try_into().ok()?);
+    let w3 = u64::from_le_bytes(bytes[24..32].try_into().ok()?);
+    let h0 = w0 ^ w2.rotate_left(13);
+    let h1 = w1 ^ w3.rotate_left(29);
     Some((trimmed, h0, h1))
 }
 
@@ -127,7 +134,7 @@ struct SessionState {
     pending_nonce: Option<u64>,
     last_attested_at: Option<Instant>,
     used_nonces: HashSet<u64>,
-    last_text_hash: Option<String>,
+    used_nonces_order: VecDeque<u64>,
 }
 
 impl SessionState {
@@ -146,7 +153,32 @@ impl SessionState {
             pending_nonce: None,
             last_attested_at: None,
             used_nonces: HashSet::new(),
-            last_text_hash: None,
+            used_nonces_order: VecDeque::new(),
+        }
+    }
+
+    fn record_used_nonce(&mut self, nonce: u64) {
+        if self.used_nonces.insert(nonce) {
+            self.used_nonces_order.push_back(nonce);
+            while self.used_nonces_order.len() > MAX_USED_NONCES_PER_SESSION {
+                if let Some(old) = self.used_nonces_order.pop_front() {
+                    self.used_nonces.remove(&old);
+                }
+            }
+        }
+    }
+
+    fn refresh_attestation_expiry(&mut self, cfg: &AttestConfig) {
+        if self.attested {
+            if let Some(ts) = self.last_attested_at {
+                if ts.elapsed() > cfg.ttl {
+                    self.attested = false;
+                    self.is_verified = false;
+                }
+            } else {
+                self.attested = false;
+                self.is_verified = false;
+            }
         }
     }
 
@@ -207,23 +239,51 @@ impl ServerState {
 
         let mut allowed_text_hashes = HashSet::new();
         if let Ok(raw) = env::var("AEGIS_ALLOWED_TEXT_HASHES") {
-            for item in raw.split(',') {
-                let h = item.trim().to_ascii_lowercase();
-                if h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    allowed_text_hashes.insert(h);
+            let trimmed_raw = raw.trim();
+            if !trimmed_raw.is_empty() {
+                let mut invalid_entries = Vec::new();
+                for item in trimmed_raw.split(',') {
+                    let h = item.trim().to_ascii_lowercase();
+                    if h.is_empty() {
+                        continue;
+                    }
+                    if h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        allowed_text_hashes.insert(h);
+                    } else {
+                        invalid_entries.push(h);
+                    }
+                }
+                if !invalid_entries.is_empty() || allowed_text_hashes.is_empty() {
+                    eprintln!(
+                        "[server] FATAL: invalid AEGIS_ALLOWED_TEXT_HASHES entries ({:?}); refusing fail-open startup.",
+                        invalid_entries
+                    );
+                    std::process::exit(1);
                 }
             }
         }
 
-        let daemon_key = env::var("AEGIS_DAEMON_KEY")
-            .ok()
-            .and_then(|s| parse_u64_hex_or_dec(s.trim()))
-            .unwrap_or(DEFAULT_DAEMON_ATTEST_KEY);
+        let daemon_key = match env::var("AEGIS_DAEMON_KEY") {
+            Ok(s) if !s.trim().is_empty() => match parse_u64_hex_or_dec(s.trim()) {
+                Some(v) => v,
+                None => {
+                    eprintln!("[server] FATAL: invalid AEGIS_DAEMON_KEY '{}'", s.trim());
+                    std::process::exit(1);
+                }
+            },
+            _ => DEFAULT_DAEMON_ATTEST_KEY,
+        };
 
-        let ttl_secs = env::var("AEGIS_ATTEST_TTL_SECS")
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(300);
+        let ttl_secs = match env::var("AEGIS_ATTEST_TTL_SECS") {
+            Ok(s) if !s.trim().is_empty() => match s.trim().parse::<u64>() {
+                Ok(v) if v > 0 => v,
+                _ => {
+                    eprintln!("[server] FATAL: invalid AEGIS_ATTEST_TTL_SECS '{}'", s.trim());
+                    std::process::exit(1);
+                }
+            },
+            _ => 300,
+        };
 
         Self {
             next_session_id: AtomicU32::new(1000),
@@ -238,6 +298,27 @@ impl ServerState {
     }
 }
 
+async fn read_line_bounded<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    let n = reader
+        .take((max_bytes + 1) as u64)
+        .read_until(b'\n', &mut buf)
+        .await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "TCP line exceeded limit",
+        ));
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
+
 async fn handle_client(stream: TcpStream, state: Arc<ServerState>) {
     let peer = match stream.peer_addr() {
         Ok(addr) => addr.to_string(),
@@ -246,14 +327,14 @@ async fn handle_client(stream: TcpStream, state: Arc<ServerState>) {
     println!("[server] Client connected: {peer}");
 
     let (reader, mut writer) = stream.into_split();
-    let mut lines = BufReader::new(reader).lines();
+    let mut buf_reader = BufReader::new(reader);
     let mut current_session_id: Option<u32> = None;
 
     let _ = writer
         .write_all(b"BANNER AegisGuard-Arena-Server v0.5 (Remote Attestation Ready)\n")
         .await;
 
-    while let Ok(Some(raw_line)) = lines.next_line().await {
+    while let Ok(Some(raw_line)) = read_line_bounded(&mut buf_reader, MAX_TCP_LINE_BYTES).await {
         let line = raw_line.trim();
         if line.is_empty() {
             continue;
@@ -283,7 +364,13 @@ async fn handle_client(stream: TcpStream, state: Arc<ServerState>) {
                     if session.is_verified { 1 } else { 0 },
                     if state.attest.require_attestation { 1 } else { 0 }
                 );
-                state.sessions.lock().await.insert(sid, session);
+                {
+                    let mut guard = state.sessions.lock().await;
+                    if let Some(old_sid) = current_session_id {
+                        guard.remove(&old_sid);
+                    }
+                    guard.insert(sid, session);
+                }
                 current_session_id = Some(sid);
                 println!("[server] Session #{sid} started for '{name}' ({peer})");
                 resp
@@ -291,11 +378,13 @@ async fn handle_client(stream: TcpStream, state: Arc<ServerState>) {
             "PING" => "PONG".to_string(),
             "CHALLENGE" => match current_session_id {
                 Some(sid) => {
+                    // Generate randomness outside the sessions mutex lock
+                    let candidate = generate_random_nonce();
                     let mut guard = state.sessions.lock().await;
                     if let Some(s) = guard.get_mut(&sid) {
-                        let mut nonce = generate_random_nonce();
+                        let mut nonce = candidate;
                         while s.used_nonces.contains(&nonce) {
-                            nonce = generate_random_nonce();
+                            nonce = hash_mix64(nonce, NONCE_FALLBACK_SEQ.fetch_add(1, Ordering::Relaxed)).max(1);
                         }
                         s.pending_nonce = Some(nonce);
                         println!("[server] Session #{sid} issued CHALLENGE nonce=0x{nonce:016x}");
@@ -327,6 +416,7 @@ async fn handle_client(stream: TcpStream, state: Arc<ServerState>) {
 
                             match parsed {
                                 None => {
+                                    s.pending_nonce = None;
                                     s.attested = false;
                                     s.is_verified = false;
                                     "ERR ATTEST_MALFORMED".to_string()
@@ -351,7 +441,7 @@ async fn handle_client(stream: TcpStream, state: Arc<ServerState>) {
                                         );
                                         "ERR ATTEST_REPLAY_OR_NO_CHALLENGE".to_string()
                                     } else {
-                                        s.used_nonces.insert(nonce);
+                                        s.record_used_nonce(nonce);
 
                                         // Separate kernel flags (bits 0..7 and 16..31) from userspace guard flags (bits 8..15)
                                         let guard_flags = (combined_flags >> 8) & 0xFF;
@@ -402,9 +492,8 @@ async fn handle_client(stream: TcpStream, state: Arc<ServerState>) {
                                         } else {
                                             s.attested = true;
                                             s.is_verified = true;
-                                            s.attest_count += 1;
+                                            s.attest_count = s.attest_count.saturating_add(1);
                                             s.last_attested_at = Some(Instant::now());
-                                            s.last_text_hash = Some(hash_hex.clone());
                                             let blocked_ring0 = (kernel_flags >> 16) & 0xFFFF;
                                             println!(
                                                 "[server][ATTEST-OK] Session #{sid} pid={pid} count={} text={}... ring0_blocks={blocked_ring0}",
@@ -430,9 +519,12 @@ async fn handle_client(stream: TcpStream, state: Arc<ServerState>) {
             }
             "STATUS" => match current_session_id {
                 Some(sid) => {
-                    let guard = state.sessions.lock().await;
-                    match guard.get(&sid) {
-                        Some(s) => s.format_state(),
+                    let mut guard = state.sessions.lock().await;
+                    match guard.get_mut(&sid) {
+                        Some(s) => {
+                            s.refresh_attestation_expiry(&state.attest);
+                            s.format_state()
+                        }
                         None => "ERR NO_SESSION".to_string(),
                     }
                 }
@@ -476,10 +568,10 @@ async fn handle_client(stream: TcpStream, state: Arc<ServerState>) {
                                 } else if s.ammo <= 0 {
                                     "ERR OUT_OF_AMMO".to_string()
                                 } else {
-                                    s.ammo -= 1;
-                                    s.score += 25;
-                                    s.kills += 1;
-                                    s.hp = (s.hp - 15).max(0);
+                                    s.ammo = s.ammo.saturating_sub(1);
+                                    s.score = s.score.saturating_add(25);
+                                    s.kills = s.kills.saturating_add(1);
+                                    s.hp = s.hp.saturating_sub(15).max(0);
                                     println!(
                                         "[server] Session #{sid} SHOOT -> hp={} ammo={} score={}",
                                         s.hp, s.ammo, s.score
@@ -539,7 +631,7 @@ async fn handle_client(stream: TcpStream, state: Arc<ServerState>) {
                             "ERR BONUS_ALREADY_CLAIMED".to_string()
                         } else {
                             s.vip_unlocked = true;
-                            s.score += 500;
+                            s.score = s.score.saturating_add(500);
                             println!(
                                 "[server] Session #{sid} CLAIM_BONUS accepted (attested={}) -> score={}",
                                 s.attested, s.score

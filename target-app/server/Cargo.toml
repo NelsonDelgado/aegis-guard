@@ -2,7 +2,7 @@
 name = "aegis-server"
 version = "0.1.0"
 edition = "2021"
-description = "AegisGuard Phase 0 authoritative TCP game server & future attestation verifier"
+description = "AegisGuard authoritative TCP game server and Phase 5 cryptographic attestation verifier"
 
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }

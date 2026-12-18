@@ -2,7 +2,7 @@
 name = "aegis-daemon"
 version = "0.1.0"
 edition = "2021"
-description = "AegisGuard Phase 3 userspace Rust daemon for eBPF LSM management and real-time telemetry"
+description = "AegisGuard Phases 3-5 userspace Rust daemon for eBPF LSM, LKM VMA scans, and signed attestation telemetry"
 
 [dependencies]
 aegis-common = { path = "../common", features = ["user"] }

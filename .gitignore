@@ -12,22 +12,17 @@ target/
 *.symvers
 .*.cmd
 .tmp_versions/
-Module.symvers
 
-# Phase 0, 1, 2 & 3 generated artifacts
+# Generated binaries, headers, and patched test outputs (Phases 0-5)
+*.patched
 target-app/client/aegis-client
-target-app/client/aegis-client.patched
 target-app/client/aegis-client-baseline
-target-app/client/aegis-client-baseline.patched
 protector/runtime-guard/aegis-stamp
-protector/llvm-pass/libAegisObfuscator.so
 protector/bytecode-vm/include/vm_generated.h
 kernel-guard/ebpf-lsm/src/btf_offsets.rs
 redteam-suite/mem-reader/mem-reader
 redteam-suite/elf-patcher/elf-patcher
-redteam-suite/ld-preload-hook/libhook.so
 redteam-suite/shellcode-injector/shellcode-injector
-redteam-suite/shellcode-injector/libdummy_untrusted.so
 
 # Python bytecode
 __pycache__/

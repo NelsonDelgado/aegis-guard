@@ -50,13 +50,27 @@ cleanup() {
 }
 trap cleanup EXIT
 
+wait_for_log() {
+  local pattern="$1" file="$2" retries="${3:-30}" label="${4:-process}"
+  for _ in $(seq 1 "${retries}"); do
+    if grep -q "${pattern}" "${file}" 2>/dev/null; then
+      return 0
+    fi
+    sleep 0.1
+  done
+  echo "FAIL: Timed out waiting for ${label}:" >&2
+  cat "${file}" 2>/dev/null >&2 || true
+  exit 1
+}
+
 send_cmd() {
   python3 -c '
 import socket, sys
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.connect(sys.argv[1])
 s.sendall((sys.argv[2] + "\n").encode())
-print(s.recv(8192).decode().strip())
+f = s.makefile("r", encoding="utf-8")
+print(f.readline().strip())
 s.close()
 ' "${SOCK}" "$1"
 }
@@ -79,14 +93,9 @@ fi
 echo "  PASS: /dev/aegis created ($(ls -l /dev/aegis))"
 
 echo "[2/6] Starting aegis-daemon and verifying LKM_STATUS..."
-sudo "${DAEMON_BIN}" --ebpf "${EBPF_OBJ}" --socket "${SOCK}" > "${TMP_DIR}/daemon.log" 2>&1 &
+sudo "${DAEMON_BIN}" --ebpf "${EBPF_OBJ}" --socket "${SOCK}" </dev/null > "${TMP_DIR}/daemon.log" 2>&1 &
 DAEMON_PID=$!
-for _ in $(seq 1 50); do
-  if grep -q "READY — Ring-0 eBPF LSM protection active" "${TMP_DIR}/daemon.log" 2>/dev/null; then
-    break
-  fi
-  sleep 0.1
-done
+wait_for_log "READY — Ring-0 eBPF LSM protection active" "${TMP_DIR}/daemon.log" 50 "aegis-daemon"
 
 LKM_ST="$(send_cmd "LKM_STATUS")"
 echo "  LKM_STATUS -> ${LKM_ST}"
@@ -96,14 +105,14 @@ echo "[3/6] Scanning clean protected aegis-client (expecting VMA_CLEAN, zero fal
 PORT=17794
 AEGIS_BIND="127.0.0.1:${PORT}" "${SERVER_BIN}" > "${TMP_DIR}/server.log" 2>&1 &
 SERVER_PID=$!
-for _ in $(seq 1 30); do grep -q "listening on" "${TMP_DIR}/server.log" 2>/dev/null && break; sleep 0.1; done
+wait_for_log "listening on" "${TMP_DIR}/server.log" 30 "aegis-server"
 
 FIFO="${TMP_DIR}/client.in"
 mkfifo "${FIFO}"
 "${CLIENT_BIN}" --host 127.0.0.1 --port "${PORT}" --player phase4_clean < "${FIFO}" > "${TMP_DIR}/client.log" 2>&1 &
 CLIENT_PID=$!
 exec 3>"${FIFO}"
-for _ in $(seq 1 30); do grep -q "\[LOCAL\]" "${TMP_DIR}/client.log" 2>/dev/null && break; sleep 0.1; done
+wait_for_log "\[LOCAL\]" "${TMP_DIR}/client.log" 30 "aegis-client"
 
 CLEAN_RES="$(send_cmd "VMA_SCAN ${CLIENT_PID}")"
 echo "  VMA_SCAN(clean) -> ${CLEAN_RES}"
@@ -118,7 +127,7 @@ echo "  PASS: Clean client reported zero VMA anomalies."
 echo "[4/6] Scanning RWX anonymous executable mapping (--mode rwx)..."
 "${HARNESS_BIN}" --mode rwx --hold-sec 20 > "${TMP_DIR}/rwx.log" 2>&1 &
 HARNESS_PID=$!
-for _ in $(seq 1 30); do grep -q "^READY " "${TMP_DIR}/rwx.log" 2>/dev/null && break; sleep 0.1; done
+wait_for_log "^READY " "${TMP_DIR}/rwx.log" 30 "rwx harness"
 RWX_LINE="$(cat "${TMP_DIR}/rwx.log")"
 RWX_ADDR="$(echo "${RWX_LINE}" | sed -n 's/.*ADDR=\(0x[0-9a-fA-F]*\).*/\1/p')"
 echo "  Harness: ${RWX_LINE}"
@@ -137,7 +146,7 @@ echo "  PASS: RWX anonymous mapping detected at exact address ${RWX_ADDR}."
 echo "[5/6] Scanning W^X staged anonymous executable mapping (mmap RW -> mprotect RX)..."
 "${HARNESS_BIN}" --mode wx --hold-sec 20 > "${TMP_DIR}/wx.log" 2>&1 &
 HARNESS_PID=$!
-for _ in $(seq 1 30); do grep -q "^READY " "${TMP_DIR}/wx.log" 2>/dev/null && break; sleep 0.1; done
+wait_for_log "^READY " "${TMP_DIR}/wx.log" 30 "wx harness"
 WX_LINE="$(cat "${TMP_DIR}/wx.log")"
 WX_ADDR="$(echo "${WX_LINE}" | sed -n 's/.*ADDR=\(0x[0-9a-fA-F]*\).*/\1/p')"
 echo "  Harness: ${WX_LINE}"
@@ -157,7 +166,7 @@ echo "[6/6] Scanning untrusted shared library loaded from /tmp/ (--mode untruste
 cp "${DUMMY_SO}" "${TMP_LIB}"
 "${HARNESS_BIN}" --mode untrusted-lib --lib "${TMP_LIB}" --hold-sec 20 > "${TMP_DIR}/lib.log" 2>&1 &
 HARNESS_PID=$!
-for _ in $(seq 1 30); do grep -q "^READY " "${TMP_DIR}/lib.log" 2>/dev/null && break; sleep 0.1; done
+wait_for_log "^READY " "${TMP_DIR}/lib.log" 30 "untrusted-lib harness"
 LIB_LINE="$(cat "${TMP_DIR}/lib.log")"
 echo "  Harness: ${LIB_LINE}"
 

@@ -96,7 +96,7 @@ count_insns() {
   objdump -d --disassemble="$2" "$1" | grep -E '^[[:space:]]+[0-9a-f]+:' | wc -l | tr -d ' '
 }
 count_jumps() {
-  objdump -d --disassemble="$2" "$1" | grep -E '^[[:space:]]+[0-9a-f]+:.*\b(j[a-z]+|cmov[a-z]+)\b' | wc -l | tr -d ' '
+  (objdump -d --disassemble="$2" "$1" | grep -E '^[[:space:]]+[0-9a-f]+:.*\b(j[a-z]+|cmov[a-z]+)\b' || true) | wc -l | tr -d ' '
 }
 
 for fn in can_shoot verify_license_key print_protected_banner; do
@@ -144,12 +144,19 @@ echo "----------------------------------------------------------------"
 PORT=17779
 AEGIS_BIND="127.0.0.1:${PORT}" "${SERVER_BIN}" > "${TMP_DIR}/server.log" 2>&1 &
 SERVER_PID=$!
+SERVER_READY=0
 for _ in $(seq 1 30); do
   if grep -q "listening on" "${TMP_DIR}/server.log" 2>/dev/null; then
+    SERVER_READY=1
     break
   fi
   sleep 0.1
 done
+if [ "${SERVER_READY}" -ne 1 ]; then
+  echo "[FAIL] aegis-server failed to start:" >&2
+  cat "${TMP_DIR}/server.log" >&2 || true
+  exit 1
+fi
 
 LIVE_OUT="$(printf "unlock WRONG-KEY\nunlock AEGIS-PRO-2026\ntoken 0xabcdef01\nquit\n" \
   | "${PROTECTED_BIN}" --host 127.0.0.1 --port "${PORT}" --player phase2_hero)"
