@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# AegisGuard Interactive Red vs. Blue Showcase (Phases 0-3, expanding in Phases 4-7)
+# AegisGuard Interactive Red vs. Blue Showcase (Phases 0-4, expanding in Phases 5-7)
 # Runs every attack first against the UNPROTECTED baseline binary (showing it succeed),
 # then against the PROTECTED AegisGuard stack (showing how and why it fails).
 #
@@ -22,6 +22,9 @@ PROTECTED_BIN="./target-app/client/aegis-client"
 MEM_READER="./redteam-suite/mem-reader/mem-reader"
 ELF_PATCHER="./redteam-suite/elf-patcher/elf-patcher"
 HOOK_SO="./redteam-suite/ld-preload-hook/libhook.so"
+HARNESS_BIN="./redteam-suite/shellcode-injector/shellcode-injector"
+DUMMY_SO="./redteam-suite/shellcode-injector/libdummy_untrusted.so"
+LKM_KO="./kernel-guard/lkm/aegis_lkm.ko"
 EBPF_OBJ="./kernel-guard/ebpf-lsm/target/bpfel-unknown-none/release/aegis-ebpf"
 DAEMON_BIN="./kernel-guard/daemon/target/debug/aegis-daemon"
 
@@ -43,12 +46,17 @@ chmod 755 "${TMP_DIR}"
 SERVER_PID=""
 DAEMON_PID=""
 ACTIVE_CLIENT_PID=""
+HARNESS_PID=""
+LOADED_LKM=0
+TMP_UNTRUSTED_LIB="/tmp/libaegis_demo_untrusted_$$.so"
 
 cleanup() {
-  if [ -n "${ACTIVE_CLIENT_PID}" ] && kill -0 "${ACTIVE_CLIENT_PID}" 2>/dev/null; then
-    kill "${ACTIVE_CLIENT_PID}" 2>/dev/null || true
-    wait "${ACTIVE_CLIENT_PID}" 2>/dev/null || true
-  fi
+  for p in "${HARNESS_PID}" "${ACTIVE_CLIENT_PID}"; do
+    if [ -n "${p}" ] && kill -0 "${p}" 2>/dev/null; then
+      kill "${p}" 2>/dev/null || true
+      wait "${p}" 2>/dev/null || true
+    fi
+  done
   if [ -n "${DAEMON_PID}" ] && sudo kill -0 "${DAEMON_PID}" 2>/dev/null; then
     sudo kill -TERM "${DAEMON_PID}" 2>/dev/null || true
     wait "${DAEMON_PID}" 2>/dev/null || true
@@ -57,6 +65,10 @@ cleanup() {
     kill "${SERVER_PID}" 2>/dev/null || true
     wait "${SERVER_PID}" 2>/dev/null || true
   fi
+  if [ "${LOADED_LKM}" -eq 1 ] && lsmod | grep -q '^aegis_lkm '; then
+    sudo rmmod aegis_lkm || true
+  fi
+  rm -f "${TMP_UNTRUSTED_LIB}"
   rm -rf "${TMP_DIR}"
 }
 trap cleanup EXIT
@@ -103,7 +115,7 @@ printf "Kernel: %s | Active LSMs: %s\n" "$(uname -r)" "$(cat /sys/kernel/securit
 # ============================================================================
 # SCENARIO 1: Static ELF .text Patching
 # ============================================================================
-banner "SCENARIO 1/5 — Static ELF .text Patching (verify_license_key bypass)"
+banner "SCENARIO 1/6 — Static ELF .text Patching (verify_license_key bypass)"
 
 phase_before
 "${ELF_PATCHER}" "${BASELINE_BIN}" "${TMP_DIR}/baseline.patched" verify_license_key | sed 's/^/  /'
@@ -126,7 +138,7 @@ maybe_pause
 # ============================================================================
 # SCENARIO 2: LD_PRELOAD / GOT-PLT Hooking (Normal + Stealth Env-Wipe)
 # ============================================================================
-banner "SCENARIO 2/5 — LD_PRELOAD & libc GOT/PLT Hooking (Stealth Mode)"
+banner "SCENARIO 2/6 — LD_PRELOAD & libc GOT/PLT Hooking (Stealth Mode)"
 
 phase_before
 printf "  Running baseline with LD_PRELOAD=libhook.so (intercepts libc send()):\n"
@@ -148,7 +160,7 @@ maybe_pause
 # ============================================================================
 # SCENARIO 3: Static Reverse Engineering (Strings & CFG Obfuscation + Bytecode VM)
 # ============================================================================
-banner "SCENARIO 3/5 — Static Reverse Engineering (Strings, CFG & Virtualization)"
+banner "SCENARIO 3/6 — Static Reverse Engineering (Strings, CFG & Virtualization)"
 
 phase_before
 printf "  Searching baseline .rodata for secret strings:\n"
@@ -176,7 +188,7 @@ maybe_pause
 # ============================================================================
 # SCENARIO 4: External Memory Read/Write (/proc/<pid>/mem + process_vm_readv)
 # ============================================================================
-banner "SCENARIO 4/5 — External Memory Tampering (/proc/pid/mem & process_vm_readv)"
+banner "SCENARIO 4/6 — External Memory Tampering (/proc/pid/mem & process_vm_readv)"
 
 phase_before
 FIFO1="${TMP_DIR}/c1.in"
@@ -223,7 +235,7 @@ maybe_pause
 # ============================================================================
 # SCENARIO 5: Live GDB Attach + Software Breakpoint (0xCC) + SIGSTOP Freeze
 # ============================================================================
-banner "SCENARIO 5/5 — GDB Debugging, 0xCC Breakpoints & External SIGSTOP"
+banner "SCENARIO 5/6 — GDB Debugging, 0xCC Breakpoints & External SIGSTOP"
 
 phase_before
 printf "  Launching unprotected baseline under GDB with 'break verify_license_key':\n"
@@ -260,8 +272,67 @@ printf "  Protected client exited cleanly with untouched state:\n"
 grep "\[LOCAL\]" "${TMP_DIR}/c2.log" | tail -n 1 | sed 's/^/    /'
 
 explain "Live GDB attach and external SIGSTOP are blocked in Ring 0 by lsm/ptrace_access_check and lsm/task_kill (-EPERM). Even if an attacker starts the binary directly under GDB before PID registration, Ring-3 runtime-guard detects TracerPid != 0, the injected 0xCC trap byte count delta, and the resulting .text SHA-256 mismatch (exit 42)."
+maybe_pause
+
+# ============================================================================
+# SCENARIO 6: Anonymous Executable Memory (RWX & W^X) + Untrusted /tmp Library
+# ============================================================================
+banner "SCENARIO 6/6 — Anonymous Executable Memory (RWX / W^X) & Untrusted Library"
+
+phase_before
+printf "  Without Phase 4 LKM VMA inspection, anonymous executable code runs silently:\n"
+"${HARNESS_BIN}" --mode rwx --hold-sec 1 | sed 's/^/    /'
+"${HARNESS_BIN}" --mode wx --hold-sec 1 | sed 's/^/    /'
+printf "  Even W^X (mmap RW -> mprotect RX) leaves zero RWX pages, evading naive RWX-only checks.\n"
+
+phase_after
+if ! lsmod | grep -q '^aegis_lkm '; then
+  sudo insmod "${LKM_KO}"
+  LOADED_LKM=1
+fi
+
+query_daemon() {
+  python3 -c '
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sys.argv[1])
+s.sendall((sys.argv[2] + "\n").encode())
+print(s.recv(8192).decode().strip())
+s.close()
+' "${SOCK}" "$1"
+}
+
+printf "  6a) Scanning RWX anonymous executable mapping via /dev/aegis (Maple Tree walk):\n"
+"${HARNESS_BIN}" --mode rwx --hold-sec 15 > "${TMP_DIR}/h_rwx.log" 2>&1 &
+HARNESS_PID=$!
+for _ in $(seq 1 30); do grep -q "^READY " "${TMP_DIR}/h_rwx.log" 2>/dev/null && break; sleep 0.1; done
+query_daemon "VMA_SCAN ${HARNESS_PID}" | sed 's/^/    /'
+kill "${HARNESS_PID}" 2>/dev/null || true
+wait "${HARNESS_PID}" || true
+HARNESS_PID=""
+
+printf "  6b) Scanning W^X staged anonymous executable mapping (rwx=0, anon_exec=1):\n"
+"${HARNESS_BIN}" --mode wx --hold-sec 15 > "${TMP_DIR}/h_wx.log" 2>&1 &
+HARNESS_PID=$!
+for _ in $(seq 1 30); do grep -q "^READY " "${TMP_DIR}/h_wx.log" 2>/dev/null && break; sleep 0.1; done
+query_daemon "VMA_SCAN ${HARNESS_PID}" | sed 's/^/    /'
+kill "${HARNESS_PID}" 2>/dev/null || true
+wait "${HARNESS_PID}" || true
+HARNESS_PID=""
+
+printf "  6c) Scanning shared library loaded from untrusted /tmp/ path:\n"
+cp "${DUMMY_SO}" "${TMP_UNTRUSTED_LIB}"
+"${HARNESS_BIN}" --mode untrusted-lib --lib "${TMP_UNTRUSTED_LIB}" --hold-sec 15 > "${TMP_DIR}/h_lib.log" 2>&1 &
+HARNESS_PID=$!
+for _ in $(seq 1 30); do grep -q "^READY " "${TMP_DIR}/h_lib.log" 2>/dev/null && break; sleep 0.1; done
+query_daemon "VMA_SCAN ${HARNESS_PID}" | sed 's/^/    /'
+kill "${HARNESS_PID}" 2>/dev/null || true
+wait "${HARNESS_PID}" || true
+HARNESS_PID=""
+
+explain "eBPF LSM blocks external access, but cannot walk the kernel's mm_struct Maple Tree directly. Our Phase 4 LKM (aegis_lkm.ko -> /dev/aegis) iterates every vm_area_struct under mmap_read_lock(), flagging RWX pages, any anonymous VM_EXEC page (catching W^X staging too), and executable libraries whose d_path() falls outside trusted system directories (/lib, /usr/lib)."
 
 printf "\n%s========================================================================%s\n" "${GREEN}${BOLD}" "${RESET}"
-printf "%s Demo complete (Phases 0-3). Upcoming Phases 4-7 will add LKM VMA%s\n" "${GREEN}${BOLD}" "${RESET}"
-printf "%s shellcode detection, remote attestation, advanced bypasses, and QEMU DMA.%s\n" "${GREEN}${BOLD}" "${RESET}"
+printf "%s Demo complete (Phases 0-4). Upcoming Phases 5-7 will add remote%s\n" "${GREEN}${BOLD}" "${RESET}"
+printf "%s attestation, advanced Red Team bypasses, and QEMU DMA/hypervisor labs.%s\n" "${GREEN}${BOLD}" "${RESET}"
 printf "%s========================================================================%s\n" "${GREEN}${BOLD}" "${RESET}"

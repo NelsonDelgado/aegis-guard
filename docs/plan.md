@@ -146,21 +146,18 @@ Delivered and validated (`make test-phase3`):
 - `kernel-guard/common` and `kernel-guard/ebpf-lsm`: 3 Rust/Aya eBPF LSM hooks (`lsm/ptrace_access_check`, `lsm/file_open`, `lsm/task_kill`) blocking `mem-reader`, `/proc/<pid>/mem`, `/proc/<pid>/maps`, `process_vm_readv()`, `gdb -p`, and external `SIGSTOP` with `-EPERM` while streaming events over `BPF_MAP_TYPE_RINGBUF`.
 - `kernel-guard/daemon`: privileged Rust/Tokio daemon loading BTF hooks, managing `PROTECTED_PIDS`/`ALLOWED_PIDS`, printing real-time RingBuf alerts, and exposing a Unix control/telemetry socket (`PROTECT`, `UNPROTECT`, `STATS`, `PING`).
 
-### Phase 4 (Next): Linux Kernel Module (LKM) for VMA and injection inspection
+### Phase 4 (Done): Linux Kernel Module (LKM) for VMA and injection inspection
 
 Goal: Inspect kernel memory structures beyond eBPF limits to detect code injection and suspicious memory mappings.
 
-Deliverables:
-- `kernel-guard/lkm` (LKM in C, tested in QEMU and the Lima VM):
-  - Walks `vm_area_struct` entries via Linux 6.1+ Maple Tree (`vma_iterator`) under `mmap_read_lock`.
-  - Detects:
-    1. `RWX` memory regions (`VM_WRITE | VM_EXEC`).
-    2. Anonymous executable regions (`VM_EXEC` with `vma->vm_file == NULL`) covering both `RWX` and W^X (`mmap(RW)` -> `mprotect(RX)`) shellcode staging.
-    3. Shared libraries loaded from paths outside an explicit allowlist (for example `/tmp/`, relative paths, `(deleted)`, or `memfd:`).
-  - Exposes `/dev/aegis` (`ioctl` or structured read interface) so `aegis-daemon` can request live VMA integrity reports.
-- `redteam-suite/shellcode-injector`: allocates anonymous executable memory (`RWX` and `W^X` modes) inside a test target to verify exact anomalous VMA reporting.
+Delivered and validated (`make test-phase4` and Scenario 6 of `make demo`):
+- `kernel-guard/lkm` (`aegis_lkm.ko` in C, validated on kernel `6.8.0-155-generic`):
+  - Walks `vm_area_struct` entries via Linux 6.1+ Maple Tree (`VMA_ITERATOR` / `for_each_vma`) under `mmap_read_lock`, resolving `mm->exe_file` via `rcu_dereference` and filtering kernel special mappings (`[vdso]`) via `vma->vm_ops`.
+  - Detects `RWX` regions (`VM_WRITE | VM_EXEC`), anonymous executable regions (`VM_EXEC` with `vm_file == NULL`, catching both `RWX` and `W^X` `mmap(RW) -> mprotect(RX)`), `memfd:` fileless mappings, `(deleted)` mappings, and executable shared libraries outside trusted directories (`/lib/`, `/usr/lib/`, `/lib64/`, `/usr/lib64/`, `/usr/libexec/`).
+  - Exposes `/dev/aegis` (`AEGIS_IOC_VERSION` and `AEGIS_IOC_SCAN_VMA` over `kvzalloc`-backed `9016`-byte requests), wired into `aegis-daemon` via `LKM_STATUS` and `VMA_SCAN <pid>` commands.
+- `redteam-suite/shellcode-injector`: benign self-contained VMA test harness (`--mode rwx`, `--mode wx`, `--mode untrusted-lib`) proving zero false positives on clean `aegis-client` (`38` VMAs, `7` exec) and exact address/path detection on every anomalous VMA.
 
-### Phase 5: Cryptographic remote attestation (Kernel <-> Bytecode VM <-> Server)
+### Phase 5 (Next): Cryptographic remote attestation (Kernel <-> Bytecode VM <-> Server)
 
 Goal: Close the trust loop so unloading the kernel guard, killing the daemon, or patching userspace checks is caught server-side.
 

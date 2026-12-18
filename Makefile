@@ -39,18 +39,23 @@ SERVER_BIN      := target-app/server/target/debug/aegis-server
 MEM_READER_BIN  := redteam-suite/mem-reader/mem-reader
 ELF_PATCHER_BIN := redteam-suite/elf-patcher/elf-patcher
 HOOK_SO         := redteam-suite/ld-preload-hook/libhook.so
+HARNESS_BIN     := redteam-suite/shellcode-injector/shellcode-injector
+DUMMY_SO        := redteam-suite/shellcode-injector/libdummy_untrusted.so
 
 BTF_OFFSETS_RS  := kernel-guard/ebpf-lsm/src/btf_offsets.rs
 EBPF_MANIFEST   := kernel-guard/ebpf-lsm/Cargo.toml
 EBPF_OBJ        := kernel-guard/ebpf-lsm/target/bpfel-unknown-none/release/aegis-ebpf
 DAEMON_MANIFEST := kernel-guard/daemon/Cargo.toml
 DAEMON_BIN      := kernel-guard/daemon/target/debug/aegis-daemon
+LKM_DIR         := kernel-guard/lkm
+LKM_KO          := $(LKM_DIR)/aegis_lkm.ko
 
 .PHONY: help vm-start vm-stop vm-restart vm-shell vm-status vm-delete \
         build build-runtime-guard build-llvm-pass build-bytecode-vm \
         build-client-baseline build-client build-server build-redteam \
-        build-ebpf build-daemon build-kernel-guard \
-        run-server run-client run-daemon demo report-pdf test-phase0 test-phase1 test-phase2 test-phase3 clean
+        build-ebpf build-daemon build-lkm build-kernel-guard \
+        run-server run-client run-daemon demo report-pdf \
+        test-phase0 test-phase1 test-phase2 test-phase3 test-phase4 clean
 
 help:
 	@echo "AegisGuard — Makefile targets:"
@@ -64,7 +69,7 @@ help:
 	@echo "    make vm-delete     Delete Lima VM '$(VM_NAME)'"
 	@echo ""
 	@echo "  [Linux Guest — Build & Run]"
-	@echo "    make build         Build full Phase 0–3 stack (LLVM pass, Bytecode VM, runtime-guard, eBPF LSM, daemon, target-app, Red Team)"
+	@echo "    make build         Build full Phase 0–4 stack (LLVM pass, Bytecode VM, runtime-guard, eBPF LSM, LKM, daemon, target-app, Red Team)"
 	@echo "    make run-server    Run authoritative Rust TCP server on 127.0.0.1:7777"
 	@echo "    make run-client    Run protected C++20 terminal client connecting to 127.0.0.1:7777"
 	@echo "    make run-daemon    Run privileged Ring-0 eBPF LSM daemon (requires sudo)"
@@ -72,6 +77,7 @@ help:
 	@echo "    make test-phase1   Run Phase 1 validation (runtime-guard vs. elf-patcher, LD_PRELOAD, GDB)"
 	@echo "    make test-phase2   Run Phase 2 validation (LLVM CFF, String Encryption, Bytecode VM randomization)"
 	@echo "    make test-phase3   Run Phase 3 validation (Ring-0 eBPF LSM blocking mem-reader, gdb, process_vm_readv)"
+	@echo "    make test-phase4   Run Phase 4 validation (LKM Maple Tree VMA scanner: RWX, W^X, untrusted /tmp lib)"
 	@echo "    make demo          Run side-by-side Red vs. Blue showcase (before vs. after defenses with explanations)"
 	@echo "    make report-pdf    Export docs/relatorio_aegisguard.md to academic A4 PDF (docs/relatorio_aegisguard.pdf)"
 	@echo "    make clean         Remove compiled binaries and build artifacts"
@@ -171,8 +177,8 @@ build-server:
 	@echo "[build] Compiling target-app/server (Rust + Tokio)..."
 	$(CARGO) build --manifest-path $(SERVER_MANIFEST)
 
-# --- Red Team Suite ---
-build-redteam: $(MEM_READER_BIN) $(ELF_PATCHER_BIN) $(HOOK_SO)
+# --- Red Team Suite & Validation Harnesses ---
+build-redteam: $(MEM_READER_BIN) $(ELF_PATCHER_BIN) $(HOOK_SO) $(HARNESS_BIN) $(DUMMY_SO)
 
 $(MEM_READER_BIN): redteam-suite/mem-reader/src/main.c
 	@echo "[build] Compiling redteam-suite/mem-reader..."
@@ -186,8 +192,22 @@ $(HOOK_SO): redteam-suite/ld-preload-hook/src/hook.c
 	@echo "[build] Compiling redteam-suite/ld-preload-hook/libhook.so..."
 	$(CC) $(CFLAGS) -shared -fPIC redteam-suite/ld-preload-hook/src/hook.c -ldl -o $@
 
-# --- Phase 3: Ring-0 eBPF LSM (Rust/Aya) + Telemetry Daemon ---
-build-kernel-guard: build-ebpf build-daemon
+$(HARNESS_BIN): redteam-suite/shellcode-injector/src/main.c
+	@echo "[build] Compiling redteam-suite/shellcode-injector (Phase 4 VMA test harness)..."
+	$(CC) $(CFLAGS) redteam-suite/shellcode-injector/src/main.c -ldl -o $@
+
+$(DUMMY_SO): redteam-suite/shellcode-injector/src/dummy_lib.c
+	@echo "[build] Compiling redteam-suite/shellcode-injector/libdummy_untrusted.so..."
+	$(CC) $(CFLAGS) -shared -fPIC redteam-suite/shellcode-injector/src/dummy_lib.c -o $@
+
+# --- Phase 3 & 4: Ring-0 eBPF LSM (Rust/Aya), LKM (C Maple Tree) & Daemon ---
+build-kernel-guard: build-ebpf build-daemon build-lkm
+
+build-lkm: $(LKM_KO)
+
+$(LKM_KO): $(LKM_DIR)/src/aegis_lkm.c $(LKM_DIR)/include/aegis_lkm_uapi.h $(LKM_DIR)/Makefile
+	@echo "[build] Compiling Phase 4 Linux Kernel Module ($(LKM_KO))..."
+	$(MAKE) -C $(LKM_DIR)
 
 $(BTF_OFFSETS_RS): kernel-guard/scripts/gen_btf_offsets.sh
 	@echo "[build] Generating kernel BTF struct offsets ($(BTF_OFFSETS_RS))..."
@@ -226,6 +246,9 @@ test-phase2: build-runtime-guard build-llvm-pass build-bytecode-vm build-client-
 test-phase3: build
 	bash redteam-suite/test_phase3.sh
 
+test-phase4: build
+	bash redteam-suite/test_phase4.sh
+
 demo: build
 	bash redteam-suite/demo_attacks.sh
 
@@ -241,7 +264,8 @@ clean:
 	      $(LLVM_PASS_SO) $(VM_GEN_HDR) $(VM_OBJ) $(VM_LIB) \
 	      $(CLIENT_BASELINE) $(CLIENT_BASELINE).patched \
 	      $(CLIENT_BIN) $(CLIENT_BIN).patched \
-	      $(MEM_READER_BIN) $(ELF_PATCHER_BIN) $(HOOK_SO)
+	      $(MEM_READER_BIN) $(ELF_PATCHER_BIN) $(HOOK_SO) $(HARNESS_BIN) $(DUMMY_SO)
+	$(MAKE) -C $(LKM_DIR) clean 2>/dev/null || true
 	$(CARGO) clean --manifest-path $(SERVER_MANIFEST) 2>/dev/null || true
 	$(CARGO) clean --manifest-path $(EBPF_MANIFEST) 2>/dev/null || true
 	$(CARGO) clean --manifest-path $(DAEMON_MANIFEST) 2>/dev/null || true

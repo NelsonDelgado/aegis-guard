@@ -67,7 +67,7 @@ ARCHITECTURE_SVG = """
   <!-- Ring 0 Kernel Guard -->
   <rect x="30" y="254" width="210" height="58" rx="6" fill="#eff6ff" stroke="#1d4ed8" stroke-width="1.5"/>
   <text x="135" y="275" text-anchor="middle" class="node-title">Guarda de Kernel (Ring 0)</text>
-  <text x="135" y="290" text-anchor="middle" class="node-sub">eBPF LSM (Rust/Aya) + LKM (Fase 4)</text>
+  <text x="135" y="290" text-anchor="middle" class="node-sub">eBPF LSM (Rust/Aya) + LKM (/dev/aegis)</text>
   <text x="135" y="303" text-anchor="middle" class="node-sub">RingBuf + Maple Tree VMA</text>
 
   <!-- External Red Team -->
@@ -581,7 +581,6 @@ def enhance_body_html(body_md: str) -> str:
         "Índice",
         "1. Introdução",
         "Referências",
-        "Uso de Inteligência Artificial",
     ]:
         html = html.replace(
             f"<h2>{section_title}</h2>",
@@ -621,14 +620,14 @@ def enhance_body_html(body_md: str) -> str:
         flags=re.DOTALL,
     )
 
-    # Wrap Referências items for hanging indent
+    # Wrap Referências items for hanging indent (until next h2 or end of document)
     ref_match = re.search(
-        r'(<h2[^>]*>Referências</h2>)(.*?)(<h2[^>]*>Uso de Inteligência Artificial</h2>)',
+        r'(<h2[^>]*>Referências</h2>)(.*?)(?=<h2[^>]*>|\Z)',
         html,
         flags=re.DOTALL,
     )
     if ref_match:
-        wrapped = f'{ref_match.group(1)}<div class="references">{ref_match.group(2)}</div>{ref_match.group(3)}'
+        wrapped = f'{ref_match.group(1)}<div class="references">{ref_match.group(2)}</div>'
         html = html[: ref_match.start()] + wrapped + html[ref_match.end() :]
 
     return html

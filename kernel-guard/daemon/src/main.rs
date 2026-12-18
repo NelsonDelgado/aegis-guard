@@ -1,3 +1,5 @@
+mod lkm;
+
 use std::env;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -110,6 +112,53 @@ async fn handle_control_client(stream: UnixStream, maps: Arc<Mutex<SharedMaps>>)
                     Err(e) => format!("ERR STATS_FAILED {e}"),
                 }
             }
+            "LKM_STATUS" => match lkm::query_lkm_version() {
+                Ok(ver) => format!("OK LKM_ACTIVE version=0x{ver:08x}"),
+                Err(e) => format!("OK LKM_UNLOADED reason={e}"),
+            },
+            "VMA_SCAN" => match parts.get(1).and_then(|s| s.parse::<u32>().ok()) {
+                Some(pid) if pid > 0 => match lkm::scan_pid_vmas(pid) {
+                    Ok(rep) => {
+                        let comm = lkm::cstr_slice(&rep.comm);
+                        if rep.status == 0 {
+                            format!(
+                                "VMA_CLEAN pid={} comm={} total={} exec={} rwx=0 anon_exec=0 untrusted=0 memfd=0 deleted=0",
+                                rep.pid, comm, rep.total_vmas, rep.exec_vmas
+                            )
+                        } else {
+                            let count = (rep.finding_count as usize).min(lkm::AEGIS_MAX_FINDINGS);
+                            let mut summaries = Vec::with_capacity(count);
+                            for f in &rep.findings[..count] {
+                                let flags = lkm::format_anomaly_flags(f.anomaly_flags);
+                                let path = lkm::cstr_slice(&f.path);
+                                println!(
+                                    "[aegis-daemon][VMA-ALERT] pid={} comm={} range=0x{:x}-0x{:x} flags={} path={}",
+                                    rep.pid, comm, f.vm_start, f.vm_end, flags, path
+                                );
+                                summaries.push(format!(
+                                    "0x{:x}-0x{:x}:{}:{}",
+                                    f.vm_start, f.vm_end, flags, path
+                                ));
+                            }
+                            format!(
+                                "VMA_ANOMALY pid={} comm={} total={} exec={} rwx={} anon_exec={} untrusted={} memfd={} deleted={} findings=[{}]",
+                                rep.pid,
+                                comm,
+                                rep.total_vmas,
+                                rep.exec_vmas,
+                                rep.rwx_count,
+                                rep.anon_exec_count,
+                                rep.untrusted_count,
+                                rep.memfd_count,
+                                rep.deleted_count,
+                                summaries.join(",")
+                            )
+                        }
+                    }
+                    Err(e) => format!("ERR VMA_SCAN_FAILED {e}"),
+                },
+                _ => "ERR INVALID_PID".to_string(),
+            },
             _ => format!("ERR UNKNOWN_CMD {cmd}"),
         };
 
@@ -235,6 +284,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = UnixListener::bind(&sock_path)?;
     let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o666));
     println!("[aegis-daemon] Control & telemetry socket ready: {sock_path}");
+    match lkm::query_lkm_version() {
+        Ok(ver) => println!(
+            "[aegis-daemon] Phase 4 LKM detected at {} (ABI=0x{:08x})",
+            lkm::AEGIS_DEV_PATH,
+            ver
+        ),
+        Err(_) => println!(
+            "[aegis-daemon] Phase 4 LKM not loaded ({} absent; eBPF LSM still active)",
+            lkm::AEGIS_DEV_PATH
+        ),
+    }
     println!("[aegis-daemon] READY — Ring-0 eBPF LSM protection active.");
 
     // Spawn RingBuf consumer task

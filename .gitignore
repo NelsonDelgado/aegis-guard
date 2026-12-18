@@ -26,6 +26,8 @@ kernel-guard/ebpf-lsm/src/btf_offsets.rs
 redteam-suite/mem-reader/mem-reader
 redteam-suite/elf-patcher/elf-patcher
 redteam-suite/ld-preload-hook/libhook.so
+redteam-suite/shellcode-injector/shellcode-injector
+redteam-suite/shellcode-injector/libdummy_untrusted.so
 
 # Python bytecode
 __pycache__/
