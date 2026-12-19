@@ -4,8 +4,8 @@
 mod btf_offsets;
 
 use aegis_common::{
-    AegisKernelStats, AegisSecurityEvent, ACTION_AUDITED, ACTION_BLOCKED, HOOK_FILE_OPEN_MAPS,
-    HOOK_FILE_OPEN_MEM, HOOK_PTRACE_ACCESS, HOOK_TASK_KILL,
+    AegisKernelStats, AegisSecurityEvent, ACTION_AUDITED, ACTION_AUTO_PROTECTED, ACTION_BLOCKED,
+    HOOK_BPRM_CHECK, HOOK_FILE_OPEN_MAPS, HOOK_FILE_OPEN_MEM, HOOK_PTRACE_ACCESS, HOOK_TASK_KILL,
 };
 use aya_ebpf::{
     helpers::{
@@ -17,8 +17,9 @@ use aya_ebpf::{
     programs::LsmContext,
 };
 use btf_offsets::{
-    DENTRY_D_NAME_PTR_OFF, DENTRY_D_PARENT_OFF, DENTRY_D_SB_OFF, FILE_F_PATH_DENTRY_OFF,
-    PROC_SUPER_MAGIC, SUPER_BLOCK_S_MAGIC_OFF, TASK_STRUCT_TGID_OFF,
+    BPRM_FILE_OFF, DENTRY_D_NAME_PTR_OFF, DENTRY_D_PARENT_OFF, DENTRY_D_SB_OFF, FILE_F_INODE_OFF,
+    FILE_F_PATH_DENTRY_OFF, INODE_I_INO_OFF, PROC_SUPER_MAGIC, SUPER_BLOCK_S_MAGIC_OFF,
+    TASK_STRUCT_TGID_OFF,
 };
 
 const EPERM: i32 = -1;
@@ -33,6 +34,11 @@ static PROTECTED_PIDS: HashMap<u32, u8> = HashMap::with_max_entries(64, 0);
 /// Trusted PIDs (e.g., aegis-daemon) permitted to inspect protected processes.
 #[map]
 static ALLOWED_PIDS: HashMap<u32, u8> = HashMap::with_max_entries(32, 0);
+
+/// Executable inode numbers auto-registered into PROTECTED_PIDS inside
+/// lsm/bprm_check_security at execve() time (closes the Phase 6 startup TOCTOU window).
+#[map]
+static AUTO_PROTECT_INODES: HashMap<u64, u8> = HashMap::with_max_entries(16, 0);
 
 /// Real-time security alert ring buffer streamed to aegis-daemon.
 #[map]
@@ -102,6 +108,7 @@ fn emit_event(target_pid: u32, hook_id: u32, action: u32, detail_code: u32) {
                 (HOOK_FILE_OPEN_MAPS, ACTION_BLOCKED) => (*stats_ptr).blocked_proc_maps += 1,
                 (HOOK_TASK_KILL, ACTION_BLOCKED) => (*stats_ptr).blocked_signals += 1,
                 (HOOK_TASK_KILL, ACTION_AUDITED) => (*stats_ptr).audited_signals += 1,
+                (HOOK_BPRM_CHECK, ACTION_AUTO_PROTECTED) => (*stats_ptr).auto_protected += 1,
                 _ => {}
             }
         }
@@ -302,6 +309,60 @@ fn try_task_kill(ctx: &LsmContext) -> Result<i32, i64> {
     }
 
     emit_event(target_pid, HOOK_TASK_KILL, ACTION_AUDITED, sig as u32);
+    Ok(0)
+}
+
+/// Automatically inserts the executing process's TGID into PROTECTED_PIDS at execve()
+/// time whenever the target executable's inode is listed in AUTO_PROTECT_INODES.
+/// Eliminates the startup TOCTOU race before any Ring-3 instruction runs.
+#[lsm(hook = "bprm_check_security")]
+pub fn bprm_check_security(ctx: LsmContext) -> i32 {
+    match try_bprm_check_security(&ctx) {
+        Ok(rc) => rc,
+        Err(_) => 0,
+    }
+}
+
+fn try_bprm_check_security(ctx: &LsmContext) -> Result<i32, i64> {
+    let bprm_ptr: *const u8 = ctx.arg(0);
+    let prev_ret: i64 = ctx.arg(1);
+    if prev_ret != 0 {
+        return Ok(preserve_prev_ret(prev_ret));
+    }
+    if bprm_ptr.is_null() {
+        return Ok(0);
+    }
+
+    let file_ptr: *const u8 =
+        unsafe { bpf_probe_read_kernel(bprm_ptr.add(BPRM_FILE_OFF) as *const *const u8)? };
+    if file_ptr.is_null() {
+        return Ok(0);
+    }
+
+    let inode_ptr: *const u8 =
+        unsafe { bpf_probe_read_kernel(file_ptr.add(FILE_F_INODE_OFF) as *const *const u8)? };
+    if inode_ptr.is_null() {
+        return Ok(0);
+    }
+
+    let ino: u64 = unsafe { bpf_probe_read_kernel(inode_ptr.add(INODE_I_INO_OFF) as *const u64)? };
+    if ino == 0 {
+        return Ok(0);
+    }
+
+    if unsafe { AUTO_PROTECT_INODES.get(&ino).is_some() } {
+        let tgid = (bpf_get_current_pid_tgid() >> 32) as u32;
+        if tgid > 0 {
+            let _ = PROTECTED_PIDS.insert(&tgid, &1u8, 0);
+            emit_event(
+                tgid,
+                HOOK_BPRM_CHECK,
+                ACTION_AUTO_PROTECTED,
+                (ino & 0xFFFF_FFFF) as u32,
+            );
+        }
+    }
+
     Ok(0)
 }
 

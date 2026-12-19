@@ -25,6 +25,9 @@ unsigned long off_dentry_d_parent(void)  { return __builtin_offsetof(struct dent
 unsigned long off_dentry_d_name_name(void) { return __builtin_offsetof(struct dentry, d_name.name); }
 unsigned long off_dentry_d_sb(void)      { return __builtin_offsetof(struct dentry, d_sb); }
 unsigned long off_sb_s_magic(void)       { return __builtin_offsetof(struct super_block, s_magic); }
+unsigned long off_bprm_file(void)        { return __builtin_offsetof(struct linux_binprm, file); }
+unsigned long off_file_f_inode(void)     { return __builtin_offsetof(struct file, f_inode); }
+unsigned long off_inode_i_ino(void)      { return __builtin_offsetof(struct inode, i_ino); }
 EOF
 
 cat > "${TMP_DIR}/main.c" <<'EOF'
@@ -36,6 +39,9 @@ extern unsigned long off_dentry_d_parent(void);
 extern unsigned long off_dentry_d_name_name(void);
 extern unsigned long off_dentry_d_sb(void);
 extern unsigned long off_sb_s_magic(void);
+extern unsigned long off_bprm_file(void);
+extern unsigned long off_file_f_inode(void);
+extern unsigned long off_inode_i_ino(void);
 
 int main(void) {
     printf("// AUTO-GENERATED from /sys/kernel/btf/vmlinux — DO NOT EDIT\n");
@@ -45,6 +51,9 @@ int main(void) {
     printf("pub const DENTRY_D_NAME_PTR_OFF: usize = %lu;\n", off_dentry_d_name_name());
     printf("pub const DENTRY_D_SB_OFF: usize = %lu;\n", off_dentry_d_sb());
     printf("pub const SUPER_BLOCK_S_MAGIC_OFF: usize = %lu;\n", off_sb_s_magic());
+    printf("pub const BPRM_FILE_OFF: usize = %lu;\n", off_bprm_file());
+    printf("pub const FILE_F_INODE_OFF: usize = %lu;\n", off_file_f_inode());
+    printf("pub const INODE_I_INO_OFF: usize = %lu;\n", off_inode_i_ino());
     printf("pub const PROC_SUPER_MAGIC: u64 = 0x9fa0;\n");
     return 0;
 }
@@ -54,6 +63,7 @@ clang -O2 -Wno-unknown-attributes -c "${TMP_DIR}/probe.c" -o "${TMP_DIR}/probe.o
 clang -O2 "${TMP_DIR}/main.c" "${TMP_DIR}/probe.o" -o "${TMP_DIR}/gen"
 
 mkdir -p "$(dirname "${OUT_RS}")"
-"${TMP_DIR}/gen" > "${OUT_RS}"
+"${TMP_DIR}/gen" > "${TMP_DIR}/btf_offsets.rs"
+mv "${TMP_DIR}/btf_offsets.rs" "${OUT_RS}"
 echo "[gen_btf_offsets] Generated ${OUT_RS} for kernel $(uname -r):"
 cat "${OUT_RS}"

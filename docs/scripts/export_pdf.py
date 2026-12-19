@@ -486,8 +486,8 @@ p.caption {
 }
 
 .toc-item {
-    margin: 0 0 4.5pt 0;
-    line-height: 1.45;
+    margin: 0 0 3.2pt 0;
+    line-height: 1.38;
 }
 
 .toc-item.toc-h2 {

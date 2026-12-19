@@ -41,6 +41,8 @@ ELF_PATCHER_BIN := redteam-suite/elf-patcher/elf-patcher
 HOOK_SO         := redteam-suite/ld-preload-hook/libhook.so
 HARNESS_BIN     := redteam-suite/shellcode-injector/shellcode-injector
 DUMMY_SO        := redteam-suite/shellcode-injector/libdummy_untrusted.so
+LEGACY_PROBE    := redteam-suite/advanced-bypasses/legacy-guard-probe
+MEMFD_PROBE     := redteam-suite/advanced-bypasses/memfd-probe
 
 BTF_OFFSETS_RS  := kernel-guard/ebpf-lsm/src/btf_offsets.rs
 BTF_VMLINUX     := $(wildcard /sys/kernel/btf/vmlinux)
@@ -56,7 +58,7 @@ LKM_KO          := $(LKM_DIR)/aegis_lkm.ko
         build-client-baseline build-client build-server build-redteam \
         build-ebpf build-daemon build-lkm build-kernel-guard \
         run-server run-client run-daemon demo report-pdf \
-        test-phase0 test-phase1 test-phase2 test-phase3 test-phase4 test-phase5 clean
+        test-phase0 test-phase1 test-phase2 test-phase3 test-phase4 test-phase5 test-phase6 test-all clean
 
 help:
 	@echo "AegisGuard — Makefile targets:"
@@ -70,7 +72,7 @@ help:
 	@echo "    make vm-delete     Delete Lima VM '$(VM_NAME)'"
 	@echo ""
 	@echo "  [Linux Guest — Build & Run]"
-	@echo "    make build         Build full Phase 0–5 stack (LLVM pass, Bytecode VM, runtime-guard, eBPF LSM, LKM, daemon, target-app, Red Team)"
+	@echo "    make build         Build full Phase 0–6 stack (LLVM pass, Bytecode VM, runtime-guard, eBPF LSM, LKM, daemon, target-app, Red Team)"
 	@echo "    make run-server    Run authoritative Rust TCP server on 127.0.0.1:7777"
 	@echo "    make run-client    Run protected C++20 terminal client connecting to 127.0.0.1:7777"
 	@echo "    make run-daemon    Run privileged Ring-0 eBPF LSM daemon (requires sudo)"
@@ -80,7 +82,9 @@ help:
 	@echo "    make test-phase3   Run Phase 3 validation (Ring-0 eBPF LSM blocking mem-reader, gdb, process_vm_readv)"
 	@echo "    make test-phase4   Run Phase 4 validation (LKM Maple Tree VMA scanner: RWX, W^X, untrusted /tmp lib)"
 	@echo "    make test-phase5   Run Phase 5 validation (Cryptographic remote attestation: Kernel + VM + Server)"
-	@echo "    make demo          Run side-by-side Red vs. Blue showcase (before vs. after defenses with explanations)"
+	@echo "    make test-phase6   Run Phase 6 validation (Purple Team: SO_PEERCRED, TracerPid spoof, realpath, memfd, bprm_check)"
+	@echo "    make test-all      Run full consolidated validation suite across Phases 0–6"
+	@echo "    make demo          Run side-by-side Red vs. Blue showcase (12 scenarios: before vs. after defenses)"
 	@echo "    make report-pdf    Export docs/relatorio_aegisguard.md to academic A4 PDF (docs/relatorio_aegisguard.pdf)"
 	@echo "    make clean         Remove compiled binaries and build artifacts"
 
@@ -180,7 +184,7 @@ build-server:
 	$(CARGO) build --manifest-path $(SERVER_MANIFEST)
 
 # --- Red Team Suite & Validation Harnesses ---
-build-redteam: $(MEM_READER_BIN) $(ELF_PATCHER_BIN) $(HOOK_SO) $(HARNESS_BIN) $(DUMMY_SO)
+build-redteam: $(MEM_READER_BIN) $(ELF_PATCHER_BIN) $(HOOK_SO) $(HARNESS_BIN) $(DUMMY_SO) $(LEGACY_PROBE) $(MEMFD_PROBE)
 
 $(MEM_READER_BIN): redteam-suite/mem-reader/src/main.c
 	@echo "[build] Compiling redteam-suite/mem-reader..."
@@ -201,6 +205,16 @@ $(HARNESS_BIN): redteam-suite/shellcode-injector/src/main.c
 $(DUMMY_SO): redteam-suite/shellcode-injector/src/dummy_lib.c
 	@echo "[build] Compiling redteam-suite/shellcode-injector/libdummy_untrusted.so..."
 	$(CC) $(CFLAGS) -shared -fPIC redteam-suite/shellcode-injector/src/dummy_lib.c -o $@
+
+$(LEGACY_PROBE): redteam-suite/advanced-bypasses/src/legacy_guard_probe.c $(GUARD_DIR)/src/runtime_guard.c $(GUARD_DIR)/src/sha256.c $(GUARD_DIR)/include/aegis_guard.h $(GUARD_DIR)/src/sha256.h $(GUARD_DIR)/src/stamp_internal.h
+	@echo "[build] Compiling Phase 6 legacy runtime-guard comparison probe ($(LEGACY_PROBE))..."
+	$(CC) $(CFLAGS) -DAEGIS_LEGACY_PHASE1_CHECKS -I $(GUARD_DIR)/include \
+		redteam-suite/advanced-bypasses/src/legacy_guard_probe.c \
+		$(GUARD_DIR)/src/runtime_guard.c $(GUARD_DIR)/src/sha256.c -ldl -o $@
+
+$(MEMFD_PROBE): redteam-suite/advanced-bypasses/src/memfd_probe.c
+	@echo "[build] Compiling Phase 6 memfd_create + dlopen probe ($(MEMFD_PROBE))..."
+	$(CC) $(CFLAGS) redteam-suite/advanced-bypasses/src/memfd_probe.c -ldl -o $@
 
 # --- Phase 3 & 4: Ring-0 eBPF LSM (Rust/Aya), LKM (C Maple Tree) & Daemon ---
 build-kernel-guard: build-ebpf build-daemon build-lkm
@@ -254,6 +268,12 @@ test-phase4: build
 test-phase5: build
 	bash redteam-suite/test_phase5.sh
 
+test-phase6: build
+	bash redteam-suite/test_phase6.sh
+
+test-all: build
+	bash redteam-suite/test_all.sh
+
 demo: build
 	bash redteam-suite/demo_attacks.sh
 
@@ -270,7 +290,8 @@ clean:
 	      $(BTF_OFFSETS_RS) \
 	      $(CLIENT_BASELINE) $(CLIENT_BASELINE).patched \
 	      $(CLIENT_BIN) $(CLIENT_BIN).patched \
-	      $(MEM_READER_BIN) $(ELF_PATCHER_BIN) $(HOOK_SO) $(HARNESS_BIN) $(DUMMY_SO)
+	      $(MEM_READER_BIN) $(ELF_PATCHER_BIN) $(HOOK_SO) $(HARNESS_BIN) $(DUMMY_SO) \
+	      $(LEGACY_PROBE) $(MEMFD_PROBE)
 	rm -rf $(VM_DIR)/tools/__pycache__
 	$(MAKE) -C $(LKM_DIR) clean 2>/dev/null || true
 	$(CARGO) clean --manifest-path $(SERVER_MANIFEST) 2>/dev/null || true

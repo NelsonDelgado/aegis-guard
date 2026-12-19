@@ -41,11 +41,11 @@ flowchart TD
    - An LLVM 18 pass (`libAegisObfuscator.so`) applies Control Flow Flattening (CFF), volatile-backed opaque predicates, decoy states, and compile-time string encryption to functions marked with `annotate("aegis_protect")`.
    - A custom 18-opcode bytecode VM executes license verification and integrity MAC logic using per-build randomized opcodes and rolling-key-masked bytecode.
 3. Kernel guard ([`kernel-guard/`](kernel-guard/), Mini-Vanguard concepts):
-   - eBPF LSM programs (`CONFIG_BPF_LSM`) written in Rust with `aya` attach to `lsm/ptrace_access_check`, `lsm/file_open`, and `lsm/task_kill`. They block external `ptrace`, `process_vm_readv`/`writev`, `/proc/<pid>/mem`, `/proc/<pid>/maps`, and external `SIGSTOP` with `-EPERM`, streaming alerts over a ring buffer to a privileged Rust daemon.
+   - eBPF LSM programs (`CONFIG_BPF_LSM`) written in Rust with `aya` attach to `lsm/ptrace_access_check`, `lsm/file_open`, `lsm/task_kill`, and `lsm/bprm_check_security`. They block external `ptrace`, `process_vm_readv`/`writev`, `/proc/<pid>/mem`, `/proc/<pid>/maps`, and external `SIGSTOP` with `-EPERM`, auto-protect target executables synchronously inside `execve()` at `t=0`, and stream alerts over a ring buffer to a privileged Rust daemon enforcing `SO_PEERCRED` on its Unix socket.
    - A Linux Kernel Module (LKM) in C (Phase 4) walks `task_struct` and `mm_struct` Maple Tree VMAs to detect `RWX` pages, anonymous executable memory (`VM_EXEC` with no backing file), `/memfd:` fileless mappings, and unauthorized shared libraries.
 4. Attestation, expanded Red Team suite, and hardware/hypervisor lab ([`redteam-suite/`](redteam-suite/)):
    - On-demand challenge-response attestation with server-enforced TTL (Phase 5) binds kernel telemetry, 256-bit `.text` SHA-256 hashes, and VM-computed MACs to the authoritative Rust server.
-   - An expanded adversarial suite (Phase 6) tests both blocked attacks and real bypasses discovered during pre-Phase 6 auditing (unauthenticated daemon socket `UNPROTECT`/attestation spoofing, `TracerPid` process-name spoofing, Ring-3 `.so` allowlist evasion, `memfd_create` fileless loading, and startup TOCTOU races) followed by targeted mitigations.
+   - An expanded adversarial suite (Phase 6, `redteam-suite/advanced-bypasses/`) reproduces and hardens five real-world attack vectors: daemon socket spoofing (`SO_PEERCRED`), `TracerPid:0` process-name spoofing, Ring-3 `.so` allowlist evasion (`realpath()`), fileless `memfd_create` + `dlopen` loading, and startup TOCTOU races (`lsm/bprm_check_security`).
    - A QEMU out-of-band lab (Phase 7) simulates physical-RAM DMA attacks and Ring -1 hypervisor introspection alongside IOMMU/PCI audits, `CPUID`/DMI checks, `RDTSC`+`CPUID` VM-exit timing side-channels, and server-side behavioral checks.
 
 ## Roadmap
@@ -58,7 +58,7 @@ The full eight-phase Linux plan is in [`docs/plan.md`](docs/plan.md). Planned fo
 - [x] Phase 3: Ring-0 process protection with eBPF LSM in Rust (`aya`: `ptrace_access_check`, `file_open`, `task_kill`) and real-time RingBuf telemetry daemon
 - [x] Phase 4: Linux Kernel Module (LKM) for Maple Tree VMA inspection (`/dev/aegis`), allowlists, and `shellcode-injector` VMA test harness
 - [x] Phase 5: Cryptographic remote attestation (kernel telemetry, Bytecode VM MAC, and authoritative Rust server)
-- [ ] Phase 6: Expanded Red Team bypass suite (daemon socket `SO_PEERCRED` bypass, `TracerPid` name spoofing, Ring-3 `.so` allowlist evasion, `memfd_create`, startup TOCTOU) and Purple Team hardening loop
+- [x] Phase 6: Expanded Red Team bypass suite (`SO_PEERCRED` socket spoofing, `TracerPid:0` name spoofing, Ring-3 `.so` allowlist evasion, `memfd_create` + `dlopen`, startup TOCTOU) and Purple Team hardening (`lsm/bprm_check_security`, `SO_PEERCRED`, `realpath()`, `make test-all`)
 - [ ] Phase 7: QEMU hardware/DMA physical-RAM simulation, Ring -1 hypervisor detection (`CPUID`, DMI, `RDTSC` VM-exit timing, IOMMU/PCI audit), and final threat model
 
 ## Repository layout
@@ -85,9 +85,9 @@ aegis-guard/
 │   ├── llvm-pass/            # Phase 2 LLVM 18 plugin (Control Flow Flattening, opaque predicates, string encryption)
 │   └── bytecode-vm/          # Phase 2 18-opcode randomized Bytecode VM compiler and C interpreter
 ├── kernel-guard/
-│   ├── common/               # Phase 3 shared no_std ABI types (RingBuf events & kernel stats)
-│   ├── ebpf-lsm/             # Phase 3 Rust/Aya eBPF LSM hooks (ptrace_access_check, file_open, task_kill)
-│   ├── daemon/               # Phases 3–5 privileged Rust daemon (BPF maps, RingBuf alerts, /dev/aegis VMA scans, ATTEST_REPORT)
+│   ├── common/               # Phase 3–6 shared no_std ABI types (RingBuf events & kernel stats)
+│   ├── ebpf-lsm/             # Phase 3–6 Rust/Aya eBPF LSM hooks (ptrace_access_check, file_open, task_kill, bprm_check_security)
+│   ├── daemon/               # Phases 3–6 privileged Rust daemon (BPF maps, RingBuf alerts, SO_PEERCRED, /dev/aegis VMA scans, ATTEST_REPORT)
 │   ├── lkm/                  # Phase 4 C Linux Kernel Module (Maple Tree VMA integrity scanner -> /dev/aegis)
 │   └── scripts/              # Kernel BTF struct offset generator (/sys/kernel/btf/vmlinux)
 └── redteam-suite/
@@ -95,13 +95,10 @@ aegis-guard/
     ├── elf-patcher/          # Phase 0 PoC: static ELF .text function patching
     ├── ld-preload-hook/      # Phase 1 PoC: libc send() interposition via LD_PRELOAD (normal & stealth)
     ├── shellcode-injector/   # Phase 4 benign VMA test harness (RWX, W^X anonymous exec & /tmp library)
-    ├── test_phase0.sh        # Automated Phase 0 baseline validation script
-    ├── test_phase1.sh        # Automated Phase 1 runtime-guard validation script
-    ├── test_phase2.sh        # Automated Phase 2 LLVM pass and Bytecode VM validation script
-    ├── test_phase3.sh        # Automated Phase 3 Ring-0 eBPF LSM validation script
-    ├── test_phase4.sh        # Automated Phase 4 LKM Maple Tree VMA scanner validation script
-    ├── test_phase5.sh        # Automated Phase 5 cryptographic remote attestation validation script
-    └── demo_attacks.sh       # Side-by-side Red vs. Blue showcase (before vs. after defenses)
+    ├── advanced-bypasses/    # Phase 6 Purple Team probes (SO_PEERCRED, legacy guard comparison, memfd_create + dlopen)
+    ├── test_phase0.sh .. test_phase6.sh # Automated regression suites per phase
+    ├── test_all.sh           # Consolidated Phases 0–6 validation runner (`make test-all`)
+    └── demo_attacks.sh       # Side-by-side Red vs. Blue showcase (12 scenarios: before vs. after defenses)
 ```
 
 ## Quick start (macOS host to Linux VM)
@@ -137,13 +134,8 @@ Check that `bpf` appears in `/sys/kernel/security/lsm` (for example, `lockdown,c
 make vm-shell
 # Inside the VM (/workspace/aegis-guard):
 make build
-make test-phase0
-make test-phase1
-make test-phase2
-make test-phase3
-make test-phase4
-make test-phase5
-make demo
+make test-all       # runs Phases 0 through 6 sequentially (or individual make test-phaseN)
+make demo           # 12 side-by-side Red vs. Blue scenarios (add --pause via script)
 make report-pdf
 ```
 
@@ -157,19 +149,19 @@ make run-server
 make run-client
 ```
 
-## Validation results (Phases 0 to 5)
+## Validation results (Phases 0 to 6)
 
-Results measured against the unprotected baseline binary (`aegis-client-baseline`) versus the current protected stack (`aegis-client` with `runtime-guard`, LLVM obfuscation pass, Bytecode VM, Ring-0 eBPF LSM `aegis-daemon`, Phase 4 LKM `aegis_lkm.ko`, and Phase 5 cryptographic remote attestation). See [`docs/re-comparison.md`](docs/re-comparison.md) for disassembly and string metrics.
+Results measured against the unprotected baseline binary (`aegis-client-baseline`) and pre-Phase 6 legacy behaviors versus the hardened stack (`aegis-client` with hardened `runtime-guard`, LLVM obfuscation pass, Bytecode VM, 4-hook Ring-0 eBPF LSM `aegis-daemon` with `SO_PEERCRED`, Phase 4 LKM `aegis_lkm.ko`, and Phase 5 cryptographic remote attestation). See [`docs/re-comparison.md`](docs/re-comparison.md) for disassembly and string metrics.
 
-| Attack vector or RE check | Tool | Unprotected baseline | Phases 1 to 5 protected | Next hardening phase |
+| Attack vector or RE check | Tool | Baseline / pre-hardening | Phases 1 to 6 hardened | Remaining boundary |
 | :--- | :--- | :--- | :--- | :--- |
-| Static ELF `.text` patching (and local re-stamping) | `elf-patcher` + `aegis-stamp` | Succeeded (`+500` VIP bonus unlocked) | Blocked locally (exit 42, `TEXT_HASH`) and rejected server-side if re-stamped (`ERR ATTEST_UNTRUSTED_TEXT_HASH`) | Phase 6 (Purple Team bypass suite) |
+| Static ELF `.text` patching (and local re-stamping) | `elf-patcher` + `aegis-stamp` | Succeeded (`+500` VIP bonus unlocked) | Blocked locally (exit 42, `TEXT_HASH`) and rejected server-side if re-stamped (`ERR ATTEST_UNTRUSTED_TEXT_HASH`) | Covered |
 | Plaintext secret extraction (`AEGIS-PRO-2026` and banners) | `strings` / Ghidra | Plaintext visible in `.rodata` (3/3 hits) | 0 plaintext hits (LLVM string encryption + VM bytecode) | Covered |
-| Static CFG recovery (`can_shoot`, `verify_license_key`) | `objdump` / Ghidra | Simple linear loops (`11` and `36` insns) | Flattened state machines (`74` and `77` insns) + `624`-insn randomized VM (`4/4` VM helpers flattened) | Covered |
-| `LD_PRELOAD` and libc `send()` hooking (normal and stealth) | `redteam-suite/ld-preload-hook` | Succeeded (intercepted outbound TCP) | Blocked (exit 42, `LD_PRELOAD` and `SYMBOL_HOOK`) | Phase 6 (Ring-3 `.so` allowlist evasion & `memfd_create`) |
+| Static CFG recovery (`can_shoot`, `verify_license_key`) | `objdump` / Ghidra | Simple linear loops (`11` and `36` insns) | Flattened state machines (`76` and `76` insns) + `624`-insn randomized VM (`4/4` VM helpers flattened) | Symbolic analysis (Phase 7 threat model) |
+| `LD_PRELOAD` hooking, `/lib/../../tmp/` traversal & `linux-vdso` spoof | `ld-preload-hook` + `legacy-guard-probe` | Intercepted `send()`; legacy allowlist missed crafted paths | Blocked (exit 42, `LD_PRELOAD\|SYMBOL_HOOK`) via `realpath()` canonicalization and exact vDSO matching | Covered |
 | External `/proc/<pid>/mem` and `/proc/<pid>/maps` access | `redteam-suite/mem-reader` | Succeeded (`HP` to `9999`, `SCORE` to `133700`) | Blocked in Ring 0 (`EPERM` via `lsm/file_open` + RingBuf alert) | Phase 7 (out-of-band DMA simulation) |
-| `process_vm_readv()` and live `gdb -p` attach | `process_vm_readv` / `gdb -p` | Succeeded | Blocked in Ring 0 (`EPERM` via `lsm/ptrace_access_check` + RingBuf alert) | Phase 6 (`TracerPid` spoofing & startup TOCTOU mitigation) |
+| Startup TOCTOU race (`t=0` before `PROTECT`) | `test_phase6.sh` / `mem-reader` | `/proc/<pid>/mem` opened cleanly at `t=0` | Auto-protected inside `execve()` by `lsm/bprm_check_security` (`AUTO_PROTECTED`, `EPERM` at `t=0`) | Covered |
+| `process_vm_readv()`, live `gdb -p`, and `TracerPid:0` name spoofing | `gdb` + `legacy-guard-probe` | Live attach succeeded; renamed `TracerPid:0` fooled legacy `strstr()` | Blocked in Ring 0 (`lsm/ptrace_access_check`) and Ring 3 (`\nTracerPid:` boundary, fail-closed, exit 42) | Covered |
 | External `SIGSTOP` process freeze | `kill -STOP` | Succeeded | Blocked in Ring 0 (`EPERM` via `lsm/task_kill` + RingBuf alert) | Covered |
-| Anonymous executable memory (`RWX` and `W^X`) | `redteam-suite/shellcode-injector` | Undetected (runs silently) | Detected in Ring 0 (`RWX\|ANON_EXEC` and `ANON_EXEC` via `/dev/aegis`) and fails attestation (`ERR ATTEST_VMA_ANOMALY`) | Phase 6 (`memfd_create` test) |
-| Untrusted shared library loaded from `/tmp/` | `redteam-suite/shellcode-injector` | Undetected | Detected in Ring 0 (`UNTRUSTED_PATH` via LKM `d_path()` allowlist) | Covered |
-| Unloading LKM (`rmmod`), killed daemon, forged MAC, or replay | `test_phase5.sh` / raw TCP | Unchecked | Rejected server-side (`ERR ATTEST_LKM_MISSING`, `ERR ATTEST_INVALID_KERNEL_MAC`, `ERR ATTEST_REPLAY_OR_NO_CHALLENGE`) and session revoked | Phase 6 (daemon socket `SO_PEERCRED` hardening & `make test-all`) |
+| Anonymous executable memory (`RWX`, `W^X`), `/tmp/` lib & fileless `memfd_create` | `shellcode-injector` + `memfd-probe` | Undetected (runs silently) | Detected in Ring 0 (`RWX\|ANON_EXEC`, `ANON_EXEC`, `UNTRUSTED_PATH`, `MEMFD`) and rejected (`ERR ATTEST_VMA_ANOMALY`) | Covered |
+| Daemon socket spoofing (`UNPROTECT` / cross-PID `ATTEST_REPORT`), `rmmod`, replay | `daemon_peercred_probe.py` + `test_phase5.sh` | Legacy `0666` socket accepted unprivileged commands | Rejected by `SO_PEERCRED` (`ERR UNAUTHORIZED_PEER`, `ERR ATTEST_PID_MISMATCH`) and server attestation checks | Phase 7 (Ring -1 / root key extraction threat model) |

@@ -4,9 +4,11 @@ pub const HOOK_PTRACE_ACCESS: u32 = 1;
 pub const HOOK_FILE_OPEN_MEM: u32 = 2;
 pub const HOOK_FILE_OPEN_MAPS: u32 = 3;
 pub const HOOK_TASK_KILL: u32 = 4;
+pub const HOOK_BPRM_CHECK: u32 = 5;
 
 pub const ACTION_BLOCKED: u32 = 1;
 pub const ACTION_AUDITED: u32 = 2;
+pub const ACTION_AUTO_PROTECTED: u32 = 3;
 
 /// Security telemetry event streamed from Ring 0 (eBPF LSM) to Ring 3 (aegis-daemon)
 /// over BPF_MAP_TYPE_RINGBUF.
@@ -34,6 +36,7 @@ pub struct AegisKernelStats {
     pub blocked_proc_maps: u64,
     pub blocked_signals: u64,
     pub audited_signals: u64,
+    pub auto_protected: u64,
 }
 
 #[cfg(feature = "user")]

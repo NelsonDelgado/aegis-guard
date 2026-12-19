@@ -13,7 +13,7 @@ target/
 .*.cmd
 .tmp_versions/
 
-# Generated binaries, headers, and patched test outputs (Phases 0-5)
+# Generated binaries, headers, and patched test outputs (Phases 0-6)
 *.patched
 target-app/client/aegis-client
 target-app/client/aegis-client-baseline
@@ -23,6 +23,8 @@ kernel-guard/ebpf-lsm/src/btf_offsets.rs
 redteam-suite/mem-reader/mem-reader
 redteam-suite/elf-patcher/elf-patcher
 redteam-suite/shellcode-injector/shellcode-injector
+redteam-suite/advanced-bypasses/legacy-guard-probe
+redteam-suite/advanced-bypasses/memfd-probe
 
 # Python bytecode
 __pycache__/

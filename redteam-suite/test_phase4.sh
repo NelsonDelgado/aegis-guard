@@ -64,7 +64,7 @@ wait_for_log() {
 }
 
 send_cmd() {
-  python3 -c '
+  sudo python3 -c '
 import socket, sys
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.connect(sys.argv[1])

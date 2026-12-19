@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# AegisGuard Interactive Red vs. Blue Showcase (Phases 0-5, expanding in Phases 6-7)
-# Runs every attack first against the UNPROTECTED baseline binary (showing it succeed),
-# then against the PROTECTED AegisGuard stack (showing how and why it fails).
+# AegisGuard Interactive Red vs. Blue Showcase (Phases 0-6, expanding in Phase 7)
+# Runs every attack first against the UNPROTECTED/LEGACY baseline (showing it succeed),
+# then against the PROTECTED/HARDENED AegisGuard stack (showing how and why it fails).
 #
 # Usage:
 #   make demo                                      # run all scenarios continuously
@@ -25,6 +25,9 @@ STAMP_BIN="./protector/runtime-guard/aegis-stamp"
 HOOK_SO="./redteam-suite/ld-preload-hook/libhook.so"
 HARNESS_BIN="./redteam-suite/shellcode-injector/shellcode-injector"
 DUMMY_SO="./redteam-suite/shellcode-injector/libdummy_untrusted.so"
+LEGACY_PROBE="./redteam-suite/advanced-bypasses/legacy-guard-probe"
+MEMFD_PROBE="./redteam-suite/advanced-bypasses/memfd-probe"
+PEERCRED_PROBE="./redteam-suite/advanced-bypasses/src/daemon_peercred_probe.py"
 LKM_KO="./kernel-guard/lkm/aegis_lkm.ko"
 EBPF_OBJ="./kernel-guard/ebpf-lsm/target/bpfel-unknown-none/release/aegis-ebpf"
 DAEMON_BIN="./kernel-guard/daemon/target/debug/aegis-daemon"
@@ -55,6 +58,8 @@ if lsmod | grep -q '^aegis_lkm '; then
   PRELOADED_LKM=1
 fi
 TMP_UNTRUSTED_LIB="/tmp/libaegis_demo_untrusted_$$.so"
+TMP_TRAVERSAL_LIB="/tmp/aegis_demo_$$_libc.so"
+TMP_VDSO_LIB="/tmp/aegis_demo_$$_linux-vdso.so_libc.so"
 
 wait_for_log() {
   local pattern="$1" file="$2" retries="${3:-30}" label="${4:-process}"
@@ -89,7 +94,7 @@ cleanup() {
   elif [ "${LOADED_LKM}" -eq 1 ] && lsmod | grep -q '^aegis_lkm '; then
     sudo rmmod aegis_lkm || true
   fi
-  rm -f "${TMP_UNTRUSTED_LIB}"
+  rm -f "${TMP_UNTRUSTED_LIB}" "${TMP_TRAVERSAL_LIB}" "${TMP_VDSO_LIB}"
   rm -rf "${TMP_DIR}"
 }
 trap cleanup EXIT
@@ -136,7 +141,7 @@ printf "Kernel: %s | Active LSMs: %s\n" "$(uname -r)" "$(cat /sys/kernel/securit
 # ============================================================================
 # SCENARIO 1: Static ELF .text Patching
 # ============================================================================
-banner "SCENARIO 1/7 — Static ELF .text Patching (verify_license_key bypass)"
+banner "SCENARIO 1/12 — Static ELF .text Patching (verify_license_key bypass)"
 
 phase_before
 "${ELF_PATCHER}" "${BASELINE_BIN}" "${TMP_DIR}/baseline.patched" verify_license_key | sed 's/^/  /'
@@ -159,7 +164,7 @@ maybe_pause
 # ============================================================================
 # SCENARIO 2: LD_PRELOAD / GOT-PLT Hooking (Normal + Stealth Env-Wipe)
 # ============================================================================
-banner "SCENARIO 2/7 — LD_PRELOAD & libc GOT/PLT Hooking (Stealth Mode)"
+banner "SCENARIO 2/12 — LD_PRELOAD & libc GOT/PLT Hooking (Stealth Mode)"
 
 phase_before
 printf "  Running baseline with LD_PRELOAD=libhook.so (intercepts libc send()):\n"
@@ -181,7 +186,7 @@ maybe_pause
 # ============================================================================
 # SCENARIO 3: Static Reverse Engineering (Strings & CFG Obfuscation + Bytecode VM)
 # ============================================================================
-banner "SCENARIO 3/7 — Static Reverse Engineering (Strings, CFG & Virtualization)"
+banner "SCENARIO 3/12 — Static Reverse Engineering (Strings, CFG & Virtualization)"
 
 phase_before
 printf "  Searching baseline .rodata for secret strings:\n"
@@ -209,7 +214,7 @@ maybe_pause
 # ============================================================================
 # SCENARIO 4: External Memory Read/Write (/proc/<pid>/mem + process_vm_readv)
 # ============================================================================
-banner "SCENARIO 4/7 — External Memory Tampering (/proc/pid/mem & process_vm_readv)"
+banner "SCENARIO 4/12 — External Memory Tampering (/proc/pid/mem & process_vm_readv)"
 
 phase_before
 FIFO1="${TMP_DIR}/c1.in"
@@ -256,7 +261,7 @@ maybe_pause
 # ============================================================================
 # SCENARIO 5: Live GDB Attach + Software Breakpoint (0xCC) + SIGSTOP Freeze
 # ============================================================================
-banner "SCENARIO 5/7 — GDB Debugging, 0xCC Breakpoints & External SIGSTOP"
+banner "SCENARIO 5/12 — GDB Debugging, 0xCC Breakpoints & External SIGSTOP"
 
 phase_before
 printf "  Launching unprotected baseline under GDB with 'break verify_license_key':\n"
@@ -298,7 +303,7 @@ maybe_pause
 # ============================================================================
 # SCENARIO 6: Anonymous Executable Memory (RWX & W^X) + Untrusted /tmp Library
 # ============================================================================
-banner "SCENARIO 6/7 — Anonymous Executable Memory (RWX / W^X) & Untrusted Library"
+banner "SCENARIO 6/12 — Anonymous Executable Memory (RWX / W^X) & Untrusted Library"
 
 phase_before
 printf "  Without Phase 4 LKM VMA inspection, anonymous executable code runs silently:\n"
@@ -313,7 +318,7 @@ if ! lsmod | grep -q '^aegis_lkm '; then
 fi
 
 query_daemon() {
-  python3 -c '
+  sudo python3 -c '
 import socket, sys
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.connect(sys.argv[1])
@@ -358,7 +363,7 @@ maybe_pause
 # ============================================================================
 # SCENARIO 7: Re-Stamping & Killed Kernel Guard vs. Phase 5 Remote Attestation
 # ============================================================================
-banner "SCENARIO 7/7 — Re-Stamped Client & Unloaded LKM vs. Remote Attestation"
+banner "SCENARIO 7/12 — Re-Stamped Client & Unloaded LKM vs. Remote Attestation"
 
 phase_before
 RESTAMPED_BIN="${TMP_DIR}/aegis-client-restamped"
@@ -413,8 +418,187 @@ ACTIVE_CLIENT_PID=""
 grep -E "ERR ATTEST_LKM_MISSING|ERR ATTESTATION_REQUIRED" "${TMP_DIR}/cok.log" | sed 's/^/    /'
 
 explain "Local integrity checks can always be re-stamped by a determined attacker with disk access, and root can unload a kernel module. Phase 5 closes the trust loop: the Rust server issues a single-use random nonce, verifies a daemon-signed kernel health MAC (eBPF + PID protected + LKM active + VMA clean), verifies the Bytecode VM MAC, and enforces a server-side .text SHA-256 build allowlist before permitting gameplay."
+maybe_pause
+
+# ============================================================================
+# SCENARIO 8: Daemon Socket Spoofing vs. SO_PEERCRED (Phase 6 Purple Team)
+# ============================================================================
+banner "SCENARIO 8/12 — Daemon Socket Spoofing (UNPROTECT / ATTEST_REPORT) vs. SO_PEERCRED"
+
+if ! lsmod | grep -q '^aegis_lkm '; then
+  sudo insmod "${LKM_KO}"
+  LOADED_LKM=1
+fi
+
+stop_demo_daemon() {
+  if [ -n "${DAEMON_PID}" ] && sudo kill -0 "${DAEMON_PID}" 2>/dev/null; then
+    sudo kill -TERM "${DAEMON_PID}" 2>/dev/null || true
+    wait "${DAEMON_PID}" 2>/dev/null || true
+  fi
+  DAEMON_PID=""
+  sudo rm -f "${SOCK}"
+}
+
+FIFO_S8="${TMP_DIR}/c8.in"
+mkfifo "${FIFO_S8}"
+"${PROTECTED_BIN}" --host 127.0.0.1 --port "${STRICT_PORT}" --player p6_demo_victim --daemon-sock "${SOCK}" < "${FIFO_S8}" > "${TMP_DIR}/c8.log" 2>&1 &
+ACTIVE_CLIENT_PID=$!
+exec 7>"${FIFO_S8}"
+wait_for_log "\[LOCAL\]" "${TMP_DIR}/c8.log" 30 "scenario 8 client"
+
+phase_before
+stop_demo_daemon
+sudo "${DAEMON_BIN}" --ebpf "${EBPF_OBJ}" --socket "${SOCK}" --protect-pid "${ACTIVE_CLIENT_PID}" --insecure-legacy-socket </dev/null > "${TMP_DIR}/daemon_s8_legacy.log" 2>&1 &
+DAEMON_PID=$!
+wait_for_log "READY — Ring-0 eBPF LSM protection active" "${TMP_DIR}/daemon_s8_legacy.log" 50 "legacy daemon"
+printf "  Unprivileged attacker queries 0666 legacy socket without SO_PEERCRED:\n"
+python3 "${PEERCRED_PROBE}" --socket "${SOCK}" --target-pid "${ACTIVE_CLIENT_PID}" --expect-bypass
+
+phase_after
+stop_demo_daemon
+sudo "${DAEMON_BIN}" --ebpf "${EBPF_OBJ}" --socket "${SOCK}" --protect-pid "${ACTIVE_CLIENT_PID}" </dev/null > "${TMP_DIR}/daemon_s8_hard.log" 2>&1 &
+DAEMON_PID=$!
+wait_for_log "READY — Ring-0 eBPF LSM protection active" "${TMP_DIR}/daemon_s8_hard.log" 50 "hardened daemon"
+printf "  Same unprivileged attacker against Phase 6 hardened SO_PEERCRED daemon:\n"
+python3 "${PEERCRED_PROBE}" --socket "${SOCK}" --target-pid "${ACTIVE_CLIENT_PID}" --expect-blocked
+printf "  Meanwhile, legitimate non-root client self-attestation still succeeds:\n"
+printf "attest\nquit\n" >&7
+exec 7>&-
+wait "${ACTIVE_CLIENT_PID}" || true
+ACTIVE_CLIENT_PID=""
+grep "OK ATTESTED" "${TMP_DIR}/c8.log" | sed 's/^/    /'
+
+explain "In Phases 3-5 the daemon socket was world-writable (0666) without peer authentication, letting any local process strip Ring-0 protection via UNPROTECT or forge a signed kernel MAC for a clean victim PID. Phase 6 enforces Linux SO_PEERCRED on every Unix socket connection: admin commands require peer_uid == 0 (ERR UNAUTHORIZED_PEER), and ATTEST_REPORT requires peer_pid == target_pid or root (ERR ATTEST_PID_MISMATCH)."
+maybe_pause
+
+# ============================================================================
+# SCENARIO 9: TracerPid:0 Process-Name Spoofing vs. Hardened /proc Parser
+# ============================================================================
+banner "SCENARIO 9/12 — TracerPid:0 Process-Name Spoofing vs. Hardened /proc Parser"
+
+phase_before
+cp "${LEGACY_PROBE}" "${TMP_DIR}/TracerPid:0"
+chmod +x "${TMP_DIR}/TracerPid:0"
+printf "  Running legacy Ring-3 check renamed to 'TracerPid:0' under GDB:\n"
+gdb -nx -q -batch -ex "run --check-debugger" "${TMP_DIR}/TracerPid:0" 2>&1 | grep "LEGACY-PROBE" | sed 's/^/    /'
+
+phase_after
+cp "${PROTECTED_BIN}" "${TMP_DIR}/TracerPid:0"
+chmod +x "${TMP_DIR}/TracerPid:0"
+printf "  Running Phase 6 hardened aegis-client renamed to 'TracerPid:0' under GDB:\n"
+set +e
+GDB_SPOOF_OUT="$(gdb -nx -q -batch -ex "run --guard-status" "${TMP_DIR}/TracerPid:0" 2>&1)"
+set -e
+printf "%s\n" "${GDB_SPOOF_OUT}" | grep -E "AEGIS-GUARD|exited with code" | sed 's/^/    /'
+
+explain "Because /proc/self/status puts 'Name:\\t<comm>' on line 1, renaming the binary to 'TracerPid:0' tricked the legacy strstr(buf, \"TracerPid:\") scan into reading 0 even while GDB was attached. Phase 6 requires a start-of-line boundary (buf start or '\\n'), retries SYS_read on EINTR, and fails closed if /proc/self/status is unreadable."
+maybe_pause
+
+# ============================================================================
+# SCENARIO 10: Ring-3 .so Allowlist Evasion vs. realpath() Canonicalization
+# ============================================================================
+banner "SCENARIO 10/12 — Ring-3 .so Allowlist Evasion vs. realpath() Canonicalization"
+
+cp "${HOOK_SO}" "${TMP_TRAVERSAL_LIB}"
+cp "${HOOK_SO}" "${TMP_VDSO_LIB}"
+TRAVERSAL_PATH="/lib/../..${TMP_TRAVERSAL_LIB}"
+
+phase_before
+printf "  Legacy prefix/strstr allowlist with LD_PRELOAD=%s (stealth env-wipe):\n" "${TRAVERSAL_PATH}"
+AEGIS_HOOK_UNSET_ENV=1 LD_PRELOAD="${TRAVERSAL_PATH}" "${LEGACY_PROBE}" --check-preload 2>&1 | grep -E "LEGACY-PROBE|ld-preload" | sed 's/^/    /'
+printf "  Legacy allowlist with LD_PRELOAD=%s:\n" "${TMP_VDSO_LIB}"
+AEGIS_HOOK_UNSET_ENV=1 LD_PRELOAD="${TMP_VDSO_LIB}" "${LEGACY_PROBE}" --check-preload 2>&1 | grep -E "LEGACY-PROBE|ld-preload" | sed 's/^/    /'
+
+phase_after
+printf "  Hardened Phase 6 aegis-client with LD_PRELOAD=%s:\n" "${TRAVERSAL_PATH}"
+set +e
+OUT_TRAV="$(AEGIS_HOOK_UNSET_ENV=1 LD_PRELOAD="${TRAVERSAL_PATH}" "${PROTECTED_BIN}" --guard-status 2>&1)"
+RC_TRAV=$?
+set -e
+printf "%s\n" "${OUT_TRAV}" | grep -E "AEGIS-GUARD|ld-preload" | sed 's/^/    /'
+printf "    Exit code: %d\n" "${RC_TRAV}"
+
+explain "The legacy Ring-3 check matched raw string prefixes ('/lib/') and loose substrings ('linux-vdso', 'libc.so'), so '/lib/../tmp/evil_libc.so' bypassed both dl_iterate_phdr and dladdr checks. Phase 6 canonicalizes every shared-object path with realpath(), permits vDSO only by exact slash-free kernel name (e.g. linux-vdso.so.1), and verifies that libc symbols resolve to a canonical libc.so* inside /lib or /usr/lib."
+maybe_pause
+
+# ============================================================================
+# SCENARIO 11: Fileless memfd_create + dlopen vs. LKM & Remote Attestation
+# ============================================================================
+banner "SCENARIO 11/12 — Fileless memfd_create + dlopen vs. LKM & Remote Attestation"
+
+phase_before
+printf "  Loading benign shared library purely from anonymous RAM via memfd_create + dlopen(/proc/self/fd/N):\n"
+FIFO_S11="${TMP_DIR}/memfd11.in"
+mkfifo "${FIFO_S11}"
+"${MEMFD_PROBE}" --lib "${DUMMY_SO}" --wait-stdin --attest 127.0.0.1 "${STRICT_PORT}" "${SOCK}" "${OFFICIAL_HASH}" < "${FIFO_S11}" > "${TMP_DIR}/memfd11.log" 2>&1 &
+HARNESS_PID=$!
+exec 8>"${FIFO_S11}"
+wait_for_log "^READY " "${TMP_DIR}/memfd11.log" 30 "memfd probe"
+grep "^READY " "${TMP_DIR}/memfd11.log" | sed 's/^/    /'
+printf "    (No malicious .so file was loaded from disk — code ran straight from memfd RAM.)\n"
+
+phase_after
+query_daemon "PROTECT ${HARNESS_PID}" >/dev/null
+printf "  11a) LKM Maple Tree VMA scan detects executable memfd mapping:\n"
+query_daemon "VMA_SCAN ${HARNESS_PID}" | sed 's/^/    /'
+printf "  11b) Process attempts Phase 5 remote attestation -> rejected server-side:\n"
+printf "go\n" >&8
+exec 8>&-
+wait "${HARNESS_PID}" || true
+HARNESS_PID=""
+grep -E "^(DAEMON_REPORT|SERVER_ATTEST) " "${TMP_DIR}/memfd11.log" | sed 's/^/    /'
+
+explain "Fileless dlopen() over memfd_create() avoids touching /tmp on disk, but the kernel still creates an executable file-backed VMA whose d_path() begins with '/memfd:'. Phase 4's LKM flags AEGIS_VMA_FLAG_MEMFD (memfd=1, vma_clean=0), and Phase 5's server refuses gameplay with ERR ATTEST_VMA_ANOMALY."
+maybe_pause
+
+# ============================================================================
+# SCENARIO 12: Startup TOCTOU Race (t=0) vs. Ring-0 lsm/bprm_check_security
+# ============================================================================
+banner "SCENARIO 12/12 — Startup TOCTOU Window (t=0) vs. lsm/bprm_check_security"
+
+phase_before
+FIFO_T1="${TMP_DIR}/toctou1.in"
+mkfifo "${FIFO_T1}"
+"${PROTECTED_BIN}" --host 127.0.0.1 --port "${STRICT_PORT}" --player p6_toctou_before --daemon-sock "${SOCK}" < "${FIFO_T1}" > "${TMP_DIR}/toctou1.log" 2>&1 &
+ACTIVE_CLIENT_PID=$!
+exec 9>"${FIFO_T1}"
+wait_for_log "\[LOCAL\]" "${TMP_DIR}/toctou1.log" 30 "toctou before client"
+printf "  Without --protect-exec, target PID=%d is exposed at t=0 before manual PROTECT:\n" "${ACTIVE_CLIENT_PID}"
+python3 -c "import os, sys; fd=os.open(f'/proc/{sys.argv[1]}/mem', os.O_RDONLY); os.close(fd); print(f'    Opened /proc/{sys.argv[1]}/mem cleanly before userspace PROTECT arrived!')" "${ACTIVE_CLIENT_PID}"
+printf "quit\n" >&9
+exec 9>&-
+wait "${ACTIVE_CLIENT_PID}" || true
+ACTIVE_CLIENT_PID=""
+
+phase_after
+stop_demo_daemon
+sudo "${DAEMON_BIN}" --ebpf "${EBPF_OBJ}" --socket "${SOCK}" --protect-exec "${PROTECTED_BIN}" </dev/null > "${TMP_DIR}/daemon_s12.log" 2>&1 &
+DAEMON_PID=$!
+wait_for_log "READY — Ring-0 eBPF LSM protection active" "${TMP_DIR}/daemon_s12.log" 50 "bprm daemon"
+
+FIFO_T2="${TMP_DIR}/toctou2.in"
+mkfifo "${FIFO_T2}"
+"${PROTECTED_BIN}" --host 127.0.0.1 --port "${STRICT_PORT}" --player p6_toctou_after --daemon-sock "${SOCK}" < "${FIFO_T2}" > "${TMP_DIR}/toctou2.log" 2>&1 &
+ACTIVE_CLIENT_PID=$!
+exec 9>"${FIFO_T2}"
+wait_for_log "\[LOCAL\]" "${TMP_DIR}/toctou2.log" 30 "toctou after client"
+
+printf "  Launched aegis-client PID=%d with ZERO manual PROTECT call; immediate mem-reader at t=0:\n" "${ACTIVE_CLIENT_PID}"
+set +e
+"${MEM_READER}" "${ACTIVE_CLIENT_PID}" 2>&1 | sed 's/^/    /'
+set -e
+sleep 0.2
+printf "  Ring-0 bprm_check_security auto-protection event & block alerts:\n"
+grep -E "AUTO_PROTECTED|BLOCKED" "${TMP_DIR}/daemon_s12.log" | tail -n 3 | sed 's/^/    /'
+printf "  Daemon STATS: %s\n" "$(query_daemon "STATS")"
+printf "quit\n" >&9
+exec 9>&-
+wait "${ACTIVE_CLIENT_PID}" || true
+ACTIVE_CLIENT_PID=""
+
+explain "Registering a PID from userspace after launch leaves a startup TOCTOU race window where an external reader can attach before PROTECT arrives. Phase 6 adds a 4th Ring-0 eBPF LSM hook (lsm/bprm_check_security) that inspects bprm->file->f_inode->i_ino inside execve() and inserts the new TGID into PROTECTED_PIDS synchronously before the first userspace instruction runs."
 
 printf "\n%s========================================================================%s\n" "${GREEN}${BOLD}" "${RESET}"
-printf "%s Demo complete (Phases 0-5). Upcoming Phases 6-7 will add advanced%s\n" "${GREEN}${BOLD}" "${RESET}"
-printf "%s Purple Team bypasses and QEMU DMA/hypervisor simulation labs.%s\n" "${GREEN}${BOLD}" "${RESET}"
+printf "%s Demo complete (Phases 0-6, 12 scenarios). Upcoming Phase 7 will add%s\n" "${GREEN}${BOLD}" "${RESET}"
+printf "%s QEMU PCIe DMA and Ring -1 hypervisor boundary simulation labs.%s\n" "${GREEN}${BOLD}" "${RESET}"
 printf "%s========================================================================%s\n" "${GREEN}${BOLD}" "${RESET}"

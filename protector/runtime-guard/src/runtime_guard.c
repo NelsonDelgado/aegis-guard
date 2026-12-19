@@ -4,8 +4,10 @@
 #include "stamp_internal.h"
 
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <link.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -246,24 +248,71 @@ uint32_t aegis_guard_check_debugger(AegisGuardReport *report) {
     /* Read /proc/self/status via direct Linux syscalls to bypass libc open/fopen hooks */
     int fd = (int)syscall(SYS_openat, AT_FDCWD, "/proc/self/status", O_RDONLY, 0);
     if (fd < 0) {
+#ifdef AEGIS_LEGACY_PHASE1_CHECKS
         return AEGIS_OK;
+#else
+        if (report) {
+            report->flags |= AEGIS_TAMPER_DEBUGGER;
+            append_detail(report, "failed to open /proc/self/status (fail-closed)");
+        }
+        return AEGIS_TAMPER_DEBUGGER;
+#endif
     }
 
     char buf[4096];
-    ssize_t n = syscall(SYS_read, fd, buf, sizeof(buf) - 1);
+    size_t total = 0;
+    while (total < sizeof(buf) - 1) {
+        ssize_t n = syscall(SYS_read, fd, buf + total, (sizeof(buf) - 1) - total);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            total = 0;
+            break;
+        }
+        if (n == 0) break;
+        total += (size_t)n;
+    }
     syscall(SYS_close, fd);
 
-    if (n <= 0) {
+    if (total == 0) {
+#ifdef AEGIS_LEGACY_PHASE1_CHECKS
         return AEGIS_OK;
+#else
+        if (report) {
+            report->flags |= AEGIS_TAMPER_DEBUGGER;
+            append_detail(report, "failed to read /proc/self/status (fail-closed)");
+        }
+        return AEGIS_TAMPER_DEBUGGER;
+#endif
     }
-    buf[n] = '\0';
+    buf[total] = '\0';
 
-    /* NOTE: Substring match without leading '\n' is intentionally retained here
-     * to be demonstrated and hardened in Phase 6 (Purple Team Red -> Blue PoC). */
     const char *needle = "TracerPid:";
-    const char *p = strstr(buf, needle);
+    const char *p = NULL;
+#ifdef AEGIS_LEGACY_PHASE1_CHECKS
+    /* Legacy Phase 1-5 behavior (vulnerable to Name:\tTracerPid:0 spoofing) */
+    p = strstr(buf, needle);
+#else
+    /* Phase 6 hardened check: require start-of-line boundary so Name:\tTracerPid:0
+     * on line 1 can never spoof the real TracerPid field. */
+    const char *scan = buf;
+    while ((scan = strstr(scan, needle)) != NULL) {
+        if (scan == buf || *(scan - 1) == '\n') {
+            p = scan;
+            break;
+        }
+        scan += 1;
+    }
+#endif
     if (!p) {
+#ifdef AEGIS_LEGACY_PHASE1_CHECKS
         return AEGIS_OK;
+#else
+        if (report) {
+            report->flags |= AEGIS_TAMPER_DEBUGGER;
+            append_detail(report, "TracerPid field missing from /proc/self/status (fail-closed)");
+        }
+        return AEGIS_TAMPER_DEBUGGER;
+#endif
     }
     p += strlen(needle);
     while (*p == ' ' || *p == '\t') {
@@ -293,17 +342,43 @@ typedef struct {
     char offending_so[160];
 } SharedObjAudit;
 
-/* NOTE: Substring checks ("linux-vdso.so", "libc.so") and raw prefix checks
- * without canonical path resolution are intentionally retained here for the
- * Phase 6 Purple Team bypass + hardening PoC. */
+#ifndef AEGIS_LEGACY_PHASE1_CHECKS
+static bool is_trusted_canonical_dir(const char *resolved) {
+    if (!resolved || resolved[0] != '/') return false;
+    if (strncmp(resolved, "/lib/", 5) == 0) return true;
+    if (strncmp(resolved, "/lib64/", 7) == 0) return true;
+    if (strncmp(resolved, "/usr/lib/", 9) == 0) return true;
+    if (strncmp(resolved, "/usr/lib64/", 11) == 0) return true;
+    return false;
+}
+
+static bool is_exact_vdso_name(const char *name) {
+    return strcmp(name, "linux-vdso.so.1") == 0 ||
+           strcmp(name, "linux-vdso64.so.1") == 0 ||
+           strcmp(name, "linux-gate.so.1") == 0;
+}
+#endif
+
 static bool is_trusted_library_path(const char *name) {
     if (!name || name[0] == '\0') return true; /* main executable */
+#ifdef AEGIS_LEGACY_PHASE1_CHECKS
+    /* Legacy Phase 1-5 behavior (vulnerable to /tmp/linux-vdso.so and /lib/../tmp/...) */
     if (strstr(name, "linux-vdso.so") != NULL) return true;
     if (strncmp(name, "/lib/", 5) == 0) return true;
     if (strncmp(name, "/lib64/", 7) == 0) return true;
     if (strncmp(name, "/usr/lib/", 9) == 0) return true;
     if (strncmp(name, "/usr/lib64/", 11) == 0) return true;
     return false;
+#else
+    /* Phase 6 hardened check: exact kernel vDSO name (no slashes) or realpath()
+     * canonicalization proving the resolved file lives inside trusted system dirs. */
+    if (is_exact_vdso_name(name)) return true;
+    char resolved[PATH_MAX];
+    if (realpath(name, resolved) == NULL) {
+        return false;
+    }
+    return is_trusted_canonical_dir(resolved);
+#endif
 }
 
 static int audit_loaded_objects_cb(struct dl_phdr_info *info, size_t size, void *data) {
@@ -344,7 +419,7 @@ uint32_t aegis_guard_check_preload_and_got(AegisGuardReport *report) {
         }
     }
 
-    /* 3. Verify critical libc symbols resolve inside libc.so (detects PLT/GOT interposition) */
+    /* 3. Verify critical libc symbols resolve inside canonical system libc.so */
     static const char *critical_libc_syms[] = {
         "send", "recv", "strcmp", "strncmp", "memcmp"
     };
@@ -357,7 +432,19 @@ uint32_t aegis_guard_check_preload_and_got(AegisGuardReport *report) {
         Dl_info dli;
         memset(&dli, 0, sizeof(dli));
         if (dladdr(addr, &dli) != 0 && dli.dli_fname != NULL) {
-            if (strstr(dli.dli_fname, "libc.so") == NULL) {
+            bool symbol_ok = false;
+#ifdef AEGIS_LEGACY_PHASE1_CHECKS
+            symbol_ok = (strstr(dli.dli_fname, "libc.so") != NULL);
+#else
+            char resolved[PATH_MAX];
+            if (realpath(dli.dli_fname, resolved) != NULL && is_trusted_canonical_dir(resolved)) {
+                const char *base = strrchr(resolved, '/');
+                if (base && strncmp(base + 1, "libc.so", 7) == 0) {
+                    symbol_ok = true;
+                }
+            }
+#endif
+            if (!symbol_ok) {
                 flags |= AEGIS_TAMPER_SYMBOL_HOOK;
                 if (report) {
                     char msg[192];

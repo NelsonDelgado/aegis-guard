@@ -2,13 +2,13 @@ mod lkm;
 
 use std::env;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
 
 use aegis_common::{
-    AegisKernelStats, AegisSecurityEvent, ACTION_AUDITED, ACTION_BLOCKED, HOOK_FILE_OPEN_MAPS,
-    HOOK_FILE_OPEN_MEM, HOOK_PTRACE_ACCESS, HOOK_TASK_KILL,
+    AegisKernelStats, AegisSecurityEvent, ACTION_AUDITED, ACTION_AUTO_PROTECTED, ACTION_BLOCKED,
+    HOOK_BPRM_CHECK, HOOK_FILE_OPEN_MAPS, HOOK_FILE_OPEN_MEM, HOOK_PTRACE_ACCESS, HOOK_TASK_KILL,
 };
 use aya::{
     maps::{HashMap as BpfHashMap, MapData, PerCpuArray, RingBuf},
@@ -25,8 +25,10 @@ const MAX_CTRL_LINE_BYTES: usize = 4096;
 struct SharedMaps {
     protected_pids: BpfHashMap<MapData, u32, u8>,
     allowed_pids: BpfHashMap<MapData, u32, u8>,
+    auto_protect_inodes: BpfHashMap<MapData, u64, u8>,
     stats: PerCpuArray<MapData, AegisKernelStats>,
     daemon_key: u64,
+    strict_peercred: bool,
 }
 
 fn aggregate_stats(stats: &PerCpuArray<MapData, AegisKernelStats>) -> Result<AegisKernelStats, aya::maps::MapError> {
@@ -37,6 +39,7 @@ fn aggregate_stats(stats: &PerCpuArray<MapData, AegisKernelStats>) -> Result<Aeg
         blocked_proc_maps: 0,
         blocked_signals: 0,
         audited_signals: 0,
+        auto_protected: 0,
     };
     for st in per_cpu.iter() {
         total.blocked_ptrace = total.blocked_ptrace.saturating_add(st.blocked_ptrace);
@@ -44,6 +47,7 @@ fn aggregate_stats(stats: &PerCpuArray<MapData, AegisKernelStats>) -> Result<Aeg
         total.blocked_proc_maps = total.blocked_proc_maps.saturating_add(st.blocked_proc_maps);
         total.blocked_signals = total.blocked_signals.saturating_add(st.blocked_signals);
         total.audited_signals = total.audited_signals.saturating_add(st.audited_signals);
+        total.auto_protected = total.auto_protected.saturating_add(st.auto_protected);
     }
     Ok(total)
 }
@@ -140,6 +144,7 @@ fn hook_name(id: u32) -> &'static str {
         HOOK_FILE_OPEN_MEM => "file_open(/proc/mem)",
         HOOK_FILE_OPEN_MAPS => "file_open(/proc/maps)",
         HOOK_TASK_KILL => "task_kill",
+        HOOK_BPRM_CHECK => "bprm_check_security",
         _ => "unknown",
     }
 }
@@ -148,6 +153,7 @@ fn action_name(act: u32) -> &'static str {
     match act {
         ACTION_BLOCKED => "BLOCKED",
         ACTION_AUDITED => "AUDITED",
+        ACTION_AUTO_PROTECTED => "AUTO_PROTECTED",
         _ => "UNKNOWN",
     }
 }
@@ -173,6 +179,10 @@ fn format_event(ev: &AegisSecurityEvent) -> String {
 }
 
 async fn handle_control_client(stream: UnixStream, maps: Arc<Mutex<SharedMaps>>) {
+    let (peer_uid, peer_pid) = match stream.peer_cred() {
+        Ok(cred) => (cred.uid(), cred.pid().map(|p| p as u32)),
+        Err(_) => (u32::MAX, None),
+    };
     let (reader, mut writer) = stream.into_split();
     let mut buf_reader = BufReader::new(reader);
 
@@ -184,42 +194,95 @@ async fn handle_control_client(stream: UnixStream, maps: Arc<Mutex<SharedMaps>>)
         let parts: Vec<&str> = line.split_whitespace().collect();
         let cmd = parts[0].to_ascii_uppercase();
 
+        let strict_peercred = { maps.lock().await.strict_peercred };
+        let is_root_peer = peer_uid == 0;
+
         let reply = match cmd.as_str() {
             "PING" => "PONG".to_string(),
-            "PROTECT" => match parts.get(1).and_then(|s| s.parse::<u32>().ok()) {
-                Some(pid) if pid > 0 => {
-                    let mut guard = maps.lock().await;
-                    prune_dead_pids(&mut guard);
-                    match guard.protected_pids.insert(&pid, &1, 0) {
-                        Ok(()) => {
-                            println!("[aegis-daemon] Protected PID registered: {pid}");
-                            format!("OK PROTECTED {pid}")
+            "PROTECT" => {
+                if strict_peercred && !is_root_peer {
+                    println!(
+                        "[aegis-daemon][AUTH-DENY] cmd=PROTECT peer_uid={} peer_pid={:?}",
+                        peer_uid, peer_pid
+                    );
+                    "ERR UNAUTHORIZED_PEER".to_string()
+                } else {
+                    match parts.get(1).and_then(|s| s.parse::<u32>().ok()) {
+                        Some(pid) if pid > 0 => {
+                            let mut guard = maps.lock().await;
+                            prune_dead_pids(&mut guard);
+                            match guard.protected_pids.insert(&pid, &1, 0) {
+                                Ok(()) => {
+                                    println!("[aegis-daemon] Protected PID registered: {pid}");
+                                    format!("OK PROTECTED {pid}")
+                                }
+                                Err(e) => format!("ERR INSERT_FAILED {e}"),
+                            }
                         }
-                        Err(e) => format!("ERR INSERT_FAILED {e}"),
+                        _ => "ERR INVALID_PID".to_string(),
                     }
                 }
-                _ => "ERR INVALID_PID".to_string(),
-            },
-            "UNPROTECT" => match parts.get(1).and_then(|s| s.parse::<u32>().ok()) {
-                Some(pid) if pid > 0 => {
-                    let mut guard = maps.lock().await;
-                    let _ = guard.protected_pids.remove(&pid);
-                    println!("[aegis-daemon] Protected PID removed: {pid}");
-                    format!("OK UNPROTECTED {pid}")
+            }
+            "UNPROTECT" => {
+                if strict_peercred && !is_root_peer {
+                    println!(
+                        "[aegis-daemon][AUTH-DENY] cmd=UNPROTECT peer_uid={} peer_pid={:?}",
+                        peer_uid, peer_pid
+                    );
+                    "ERR UNAUTHORIZED_PEER".to_string()
+                } else {
+                    match parts.get(1).and_then(|s| s.parse::<u32>().ok()) {
+                        Some(pid) if pid > 0 => {
+                            let mut guard = maps.lock().await;
+                            let _ = guard.protected_pids.remove(&pid);
+                            println!("[aegis-daemon] Protected PID removed: {pid}");
+                            format!("OK UNPROTECTED {pid}")
+                        }
+                        _ => "ERR INVALID_PID".to_string(),
+                    }
                 }
-                _ => "ERR INVALID_PID".to_string(),
-            },
+            }
+            "AUTO_PROTECT_BIN" => {
+                if strict_peercred && !is_root_peer {
+                    println!(
+                        "[aegis-daemon][AUTH-DENY] cmd=AUTO_PROTECT_BIN peer_uid={} peer_pid={:?}",
+                        peer_uid, peer_pid
+                    );
+                    "ERR UNAUTHORIZED_PEER".to_string()
+                } else if let Some(bin_path) = parts.get(1) {
+                    match fs::metadata(bin_path) {
+                        Ok(meta) => {
+                            let ino = meta.ino();
+                            let mut guard = maps.lock().await;
+                            match guard.auto_protect_inodes.insert(&ino, &1, 0) {
+                                Ok(()) => {
+                                    println!(
+                                        "[aegis-daemon] Auto-protect executable registered: {} (ino={})",
+                                        bin_path, ino
+                                    );
+                                    format!("OK AUTO_PROTECT_BIN ino={ino}")
+                                }
+                                Err(e) => format!("ERR INSERT_FAILED {e}"),
+                            }
+                        }
+                        Err(e) => format!("ERR STAT_FAILED {e}"),
+                    }
+                } else {
+                    "ERR MISSING_PATH".to_string()
+                }
+            }
             "STATS" => {
                 let mut guard = maps.lock().await;
                 prune_dead_pids(&mut guard);
                 match aggregate_stats(&guard.stats) {
                     Ok(st) => format!(
-                        "STATS blocked_ptrace={} blocked_proc_mem={} blocked_proc_maps={} blocked_signals={} audited_signals={}",
+                        "STATS blocked_ptrace={} blocked_proc_mem={} blocked_proc_maps={} blocked_signals={} audited_signals={} auto_protected={}",
                         st.blocked_ptrace,
                         st.blocked_proc_mem,
                         st.blocked_proc_maps,
                         st.blocked_signals,
-                        st.audited_signals
+                        st.audited_signals,
+                        st.auto_protected
                     ),
                     Err(e) => format!("ERR STATS_FAILED {e}"),
                 }
@@ -234,123 +297,141 @@ async fn handle_control_client(stream: UnixStream, maps: Arc<Mutex<SharedMaps>>)
                 let nonce_opt = parts.get(2).and_then(|s| parse_u64_hex_or_dec(s));
                 match (pid_opt, nonce_opt) {
                     (Some(pid), Some(nonce)) if pid > 0 => {
-                        let (is_protected, total_blocked, daemon_key) = {
-                            let mut guard = maps.lock().await;
-                            prune_dead_pids(&mut guard);
-                            let prot = guard.protected_pids.get(&pid, 0).is_ok();
-                            let blocked = aggregate_stats(&guard.stats)
-                                .map(|st| {
-                                    st.blocked_ptrace
-                                        .saturating_add(st.blocked_proc_mem)
-                                        .saturating_add(st.blocked_proc_maps)
-                                        .saturating_add(st.blocked_signals)
-                                })
-                                .unwrap_or(0);
-                            (prot, blocked, guard.daemon_key)
-                        };
+                        if strict_peercred && !is_root_peer && peer_pid != Some(pid) {
+                            println!(
+                                "[aegis-daemon][AUTH-DENY] cmd=ATTEST_REPORT claimed_pid={} peer_pid={:?} peer_uid={}",
+                                pid, peer_pid, peer_uid
+                            );
+                            "ERR ATTEST_PID_MISMATCH".to_string()
+                        } else {
+                            let (is_protected, total_blocked, daemon_key) = {
+                                let mut guard = maps.lock().await;
+                                prune_dead_pids(&mut guard);
+                                let prot = guard.protected_pids.get(&pid, 0).is_ok();
+                                let blocked = aggregate_stats(&guard.stats)
+                                    .map(|st| {
+                                        st.blocked_ptrace
+                                            .saturating_add(st.blocked_proc_mem)
+                                            .saturating_add(st.blocked_proc_maps)
+                                            .saturating_add(st.blocked_signals)
+                                    })
+                                    .unwrap_or(0);
+                                (prot, blocked, guard.daemon_key)
+                            };
 
-                        let mut kflags: u64 = KERNEL_FLAG_EBPF_ACTIVE;
-                        if is_protected {
-                            kflags |= KERNEL_FLAG_PID_PROTECTED;
-                        }
+                            let mut kflags: u64 = KERNEL_FLAG_EBPF_ACTIVE;
+                            if is_protected {
+                                kflags |= KERNEL_FLAG_PID_PROTECTED;
+                            }
 
-                        let mut lkm_ok = false;
-                        let mut vma_clean = false;
-                        let scan_res = tokio::task::spawn_blocking(move || {
-                            lkm::attest_scan_pid_vmas(pid)
-                        })
-                        .await
-                        .unwrap_or(lkm::AttestLkmResult::Unloaded);
+                            let mut lkm_ok = false;
+                            let mut vma_clean = false;
+                            let scan_res = tokio::task::spawn_blocking(move || {
+                                lkm::attest_scan_pid_vmas(pid)
+                            })
+                            .await
+                            .unwrap_or(lkm::AttestLkmResult::Unloaded);
 
-                        match scan_res {
-                            lkm::AttestLkmResult::Unloaded => {}
-                            lkm::AttestLkmResult::Scanned(rep) => {
-                                lkm_ok = true;
-                                kflags |= KERNEL_FLAG_LKM_ACTIVE;
-                                if rep.status == 0 {
-                                    vma_clean = true;
-                                    kflags |= KERNEL_FLAG_VMA_CLEAN;
-                                } else {
-                                    println!(
-                                        "[aegis-daemon][ATTEST-VMA-FAIL] pid={} rwx={} anon_exec={} untrusted={} memfd={} deleted={}",
-                                        pid,
-                                        rep.rwx_count,
-                                        rep.anon_exec_count,
-                                        rep.untrusted_count,
-                                        rep.memfd_count,
-                                        rep.deleted_count
-                                    );
+                            match scan_res {
+                                lkm::AttestLkmResult::Unloaded => {}
+                                lkm::AttestLkmResult::Scanned(rep) => {
+                                    lkm_ok = true;
+                                    kflags |= KERNEL_FLAG_LKM_ACTIVE;
+                                    if rep.status == 0 {
+                                        vma_clean = true;
+                                        kflags |= KERNEL_FLAG_VMA_CLEAN;
+                                    } else {
+                                        println!(
+                                            "[aegis-daemon][ATTEST-VMA-FAIL] pid={} rwx={} anon_exec={} untrusted={} memfd={} deleted={}",
+                                            pid,
+                                            rep.rwx_count,
+                                            rep.anon_exec_count,
+                                            rep.untrusted_count,
+                                            rep.memfd_count,
+                                            rep.deleted_count
+                                        );
+                                    }
+                                }
+                                lkm::AttestLkmResult::ScanError(e) => {
+                                    lkm_ok = true;
+                                    kflags |= KERNEL_FLAG_LKM_ACTIVE;
+                                    println!("[aegis-daemon][ATTEST-VMA-ERR] pid={} err={e}", pid);
                                 }
                             }
-                            lkm::AttestLkmResult::ScanError(e) => {
-                                lkm_ok = true;
-                                kflags |= KERNEL_FLAG_LKM_ACTIVE;
-                                println!("[aegis-daemon][ATTEST-VMA-ERR] pid={} err={e}", pid);
-                            }
-                        }
 
-                        let blocked_packed = (total_blocked.min(0xFFFF) as u64) << 16;
-                        kflags |= blocked_packed;
-                        let kmac = compute_kernel_attest_mac(daemon_key, nonce, pid, kflags);
-                        format!(
-                            "ATTEST_REPORT pid={} flags=0x{:016x} kmac=0x{:016x} ebpf=1 protected={} lkm={} vma_clean={}",
-                            pid,
-                            kflags,
-                            kmac,
-                            if is_protected { 1 } else { 0 },
-                            if lkm_ok { 1 } else { 0 },
-                            if vma_clean { 1 } else { 0 }
-                        )
+                            let blocked_packed = (total_blocked.min(0xFFFF) as u64) << 16;
+                            kflags |= blocked_packed;
+                            let kmac = compute_kernel_attest_mac(daemon_key, nonce, pid, kflags);
+                            format!(
+                                "ATTEST_REPORT pid={} flags=0x{:016x} kmac=0x{:016x} ebpf=1 protected={} lkm={} vma_clean={}",
+                                pid,
+                                kflags,
+                                kmac,
+                                if is_protected { 1 } else { 0 },
+                                if lkm_ok { 1 } else { 0 },
+                                if vma_clean { 1 } else { 0 }
+                            )
+                        }
                     }
                     _ => "ERR INVALID_ATTEST_REPORT_ARGS".to_string(),
                 }
             }
-            "VMA_SCAN" => match parts.get(1).and_then(|s| s.parse::<u32>().ok()) {
-                Some(pid) if pid > 0 => {
-                    match tokio::task::spawn_blocking(move || lkm::scan_pid_vmas(pid)).await {
-                        Ok(Ok(rep)) => {
-                            let comm = lkm::cstr_slice(&rep.comm);
-                            if rep.status == 0 {
-                                format!(
-                                    "VMA_CLEAN pid={} comm={} total={} exec={} rwx=0 anon_exec=0 untrusted=0 memfd=0 deleted=0",
-                                    rep.pid, comm, rep.total_vmas, rep.exec_vmas
-                                )
-                            } else {
-                                let count = (rep.finding_count as usize).min(lkm::AEGIS_MAX_FINDINGS);
-                                let mut summaries = Vec::with_capacity(count);
-                                for f in &rep.findings[..count] {
-                                    let flags = lkm::format_anomaly_flags(f.anomaly_flags);
-                                    let path = lkm::cstr_slice(&f.path);
-                                    println!(
-                                        "[aegis-daemon][VMA-ALERT] pid={} comm={} range=0x{:x}-0x{:x} flags={} path={}",
-                                        rep.pid, comm, f.vm_start, f.vm_end, flags, path
-                                    );
-                                    summaries.push(format!(
-                                        "0x{:x}-0x{:x}:{}:{}",
-                                        f.vm_start, f.vm_end, flags, path
-                                    ));
+            "VMA_SCAN" => {
+                if strict_peercred && !is_root_peer {
+                    println!(
+                        "[aegis-daemon][AUTH-DENY] cmd=VMA_SCAN peer_uid={} peer_pid={:?}",
+                        peer_uid, peer_pid
+                    );
+                    "ERR UNAUTHORIZED_PEER".to_string()
+                } else {
+                    match parts.get(1).and_then(|s| s.parse::<u32>().ok()) {
+                        Some(pid) if pid > 0 => {
+                            match tokio::task::spawn_blocking(move || lkm::scan_pid_vmas(pid)).await {
+                                Ok(Ok(rep)) => {
+                                    let comm = lkm::cstr_slice(&rep.comm);
+                                    if rep.status == 0 {
+                                        format!(
+                                            "VMA_CLEAN pid={} comm={} total={} exec={} rwx=0 anon_exec=0 untrusted=0 memfd=0 deleted=0",
+                                            rep.pid, comm, rep.total_vmas, rep.exec_vmas
+                                        )
+                                    } else {
+                                        let count = (rep.finding_count as usize).min(lkm::AEGIS_MAX_FINDINGS);
+                                        let mut summaries = Vec::with_capacity(count);
+                                        for f in &rep.findings[..count] {
+                                            let flags = lkm::format_anomaly_flags(f.anomaly_flags);
+                                            let path = lkm::cstr_slice(&f.path);
+                                            println!(
+                                                "[aegis-daemon][VMA-ALERT] pid={} comm={} range=0x{:x}-0x{:x} flags={} path={}",
+                                                rep.pid, comm, f.vm_start, f.vm_end, flags, path
+                                            );
+                                            summaries.push(format!(
+                                                "0x{:x}-0x{:x}:{}:{}",
+                                                f.vm_start, f.vm_end, flags, path
+                                            ));
+                                        }
+                                        format!(
+                                            "VMA_ANOMALY pid={} comm={} total={} exec={} rwx={} anon_exec={} untrusted={} memfd={} deleted={} findings=[{}]",
+                                            rep.pid,
+                                            comm,
+                                            rep.total_vmas,
+                                            rep.exec_vmas,
+                                            rep.rwx_count,
+                                            rep.anon_exec_count,
+                                            rep.untrusted_count,
+                                            rep.memfd_count,
+                                            rep.deleted_count,
+                                            summaries.join(",")
+                                        )
+                                    }
                                 }
-                                format!(
-                                    "VMA_ANOMALY pid={} comm={} total={} exec={} rwx={} anon_exec={} untrusted={} memfd={} deleted={} findings=[{}]",
-                                    rep.pid,
-                                    comm,
-                                    rep.total_vmas,
-                                    rep.exec_vmas,
-                                    rep.rwx_count,
-                                    rep.anon_exec_count,
-                                    rep.untrusted_count,
-                                    rep.memfd_count,
-                                    rep.deleted_count,
-                                    summaries.join(",")
-                                )
+                                Ok(Err(e)) => format!("ERR VMA_SCAN_FAILED {e}"),
+                                Err(e) => format!("ERR VMA_SCAN_FAILED {e}"),
                             }
                         }
-                        Ok(Err(e)) => format!("ERR VMA_SCAN_FAILED {e}"),
-                        Err(e) => format!("ERR VMA_SCAN_FAILED {e}"),
+                        _ => "ERR INVALID_PID".to_string(),
                     }
                 }
-                _ => "ERR INVALID_PID".to_string(),
-            },
+            }
             _ => format!("ERR UNKNOWN_CMD {cmd}"),
         };
 
@@ -367,6 +448,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut sock_path = "/tmp/aegis-daemon.sock".to_string();
     let mut initial_protected: Vec<u32> = Vec::new();
     let mut initial_allowed: Vec<u32> = Vec::new();
+    let mut initial_protect_execs: Vec<String> = Vec::new();
+    let mut strict_peercred = true;
 
     let args: Vec<String> = env::args().collect();
     let mut i = 1;
@@ -400,9 +483,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
+            "--protect-exec" if i + 1 < args.len() => {
+                i += 1;
+                initial_protect_execs.push(args[i].clone());
+            }
+            "--insecure-legacy-socket" => {
+                strict_peercred = false;
+            }
             "--help" | "-h" => {
                 println!(
-                    "Usage: {} [--ebpf <path>] [--socket <unix-sock>] [--protect-pid <pid>] [--allow-pid <pid>]",
+                    "Usage: {} [--ebpf <path>] [--socket <unix-sock>] [--protect-pid <pid>] [--allow-pid <pid>] [--protect-exec <bin-path>] [--insecure-legacy-socket]",
                     args[0]
                 );
                 return Ok(());
@@ -430,11 +520,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut bpf = Ebpf::load(&ebpf_bytes)?;
     let btf = Btf::from_sys_fs()?;
 
-    // Attach all 3 LSM hooks
+    // Attach all 4 LSM hooks (Phases 3 + 6 bprm_check_security TOCTOU mitigation)
     for (prog_name, lsm_hook) in [
         ("ptrace_access_check", "ptrace_access_check"),
         ("file_open", "file_open"),
         ("task_kill", "task_kill"),
+        ("bprm_check_security", "bprm_check_security"),
     ] {
         let prog: &mut Lsm = bpf
             .program_mut(prog_name)
@@ -445,7 +536,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("[aegis-daemon] Attached Ring-0 hook: lsm/{lsm_hook}");
     }
 
-    // Take ownership of ALLOWED_PIDS, PROTECTED_PIDS, STATS, and EVENTS maps for async tasks
+    // Take ownership of ALLOWED_PIDS, PROTECTED_PIDS, AUTO_PROTECT_INODES, STATS, and EVENTS maps
     let mut allowed_pids: BpfHashMap<MapData, u32, u8> =
         BpfHashMap::try_from(bpf.take_map("ALLOWED_PIDS").ok_or("ALLOWED_PIDS missing")?)?;
     let self_pid = std::process::id();
@@ -460,6 +551,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     for pid in initial_protected {
         protected_pids.insert(&pid, &1, 0)?;
         println!("[aegis-daemon] Protected PID registered: {pid}");
+    }
+
+    let mut auto_protect_inodes: BpfHashMap<MapData, u64, u8> = BpfHashMap::try_from(
+        bpf.take_map("AUTO_PROTECT_INODES")
+            .ok_or("AUTO_PROTECT_INODES missing")?,
+    )?;
+    for bin_path in initial_protect_execs {
+        let meta = fs::metadata(&bin_path)
+            .map_err(|e| format!("Failed to stat --protect-exec '{bin_path}': {e}"))?;
+        let ino = meta.ino();
+        auto_protect_inodes.insert(&ino, &1, 0)?;
+        println!(
+            "[aegis-daemon] Auto-protect executable registered: {} (ino={})",
+            bin_path, ino
+        );
     }
 
     let stats: PerCpuArray<MapData, AegisKernelStats> =
@@ -477,19 +583,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let shared_maps = Arc::new(Mutex::new(SharedMaps {
         protected_pids,
         allowed_pids,
+        auto_protect_inodes,
         stats,
         daemon_key,
+        strict_peercred,
     }));
 
-    // Bind Unix control socket for dynamic PID registration and telemetry queries.
-    // NOTE: 0o666 permissions without SO_PEERCRED are intentionally retained here
-    // to be demonstrated and hardened in Phase 6 (Purple Team Red -> Blue cycle).
+    // Bind Unix control socket. Clients connect as non-root for self-PID ATTEST_REPORT,
+    // while SO_PEERCRED (strict_peercred=true by default) enforces peer_pid==pid on
+    // ATTEST_REPORT and peer_uid==0 on PROTECT/UNPROTECT/VMA_SCAN/AUTO_PROTECT_BIN.
     if Path::new(&sock_path).exists() {
         let _ = fs::remove_file(&sock_path);
     }
     let listener = UnixListener::bind(&sock_path)?;
     let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o666));
-    println!("[aegis-daemon] Control & telemetry socket ready: {sock_path}");
+    println!(
+        "[aegis-daemon] Control & telemetry socket ready: {sock_path} (peercred={})",
+        if strict_peercred { "STRICT" } else { "LEGACY_INSECURE" }
+    );
     match lkm::query_lkm_version() {
         Ok(ver) => println!(
             "[aegis-daemon] Phase 4 LKM detected at {} (ABI=0x{:08x})",
