@@ -19,6 +19,9 @@ const KERNEL_FLAG_EBPF_ACTIVE: u64 = 1 << 0;
 const KERNEL_FLAG_PID_PROTECTED: u64 = 1 << 1;
 const KERNEL_FLAG_LKM_ACTIVE: u64 = 1 << 2;
 const KERNEL_FLAG_VMA_CLEAN: u64 = 1 << 3;
+const KERNEL_FLAG_IOMMU_ACTIVE: u64 = 1 << 4;
+const KERNEL_FLAG_PCI_CLEAN: u64 = 1 << 5;
+const GUARD_FLAG_HYPERVISOR: u64 = 1 << 7;
 
 fn hash_mix64(acc: u64, data: u64) -> u64 {
     let mut mixed = (acc ^ data).wrapping_mul(0x0000_0100_0000_01b3);
@@ -127,9 +130,14 @@ struct SessionState {
     ammo: i32,
     score: i32,
     kills: u32,
+    pos_x: i32,
+    pos_y: i32,
     is_verified: bool,
     vip_unlocked: bool,
     attested: bool,
+    revoked: bool,
+    invariant_violations: u32,
+    last_shot_at: Option<Instant>,
     attest_count: u32,
     pending_nonce: Option<u64>,
     last_attested_at: Option<Instant>,
@@ -146,9 +154,14 @@ impl SessionState {
             ammo: 10,
             score: 0,
             kills: 0,
+            pos_x: 0,
+            pos_y: 0,
             is_verified: !require_attestation,
             vip_unlocked: false,
             attested: false,
+            revoked: false,
+            invariant_violations: 0,
+            last_shot_at: None,
             attest_count: 0,
             pending_nonce: None,
             last_attested_at: None,
@@ -183,6 +196,9 @@ impl SessionState {
     }
 
     fn check_attestation_gate(&mut self, cfg: &AttestConfig) -> Result<(), &'static str> {
+        if self.revoked {
+            return Err("ERR SESSION_REVOKED");
+        }
         if !cfg.require_attestation {
             return Ok(());
         }
@@ -220,6 +236,11 @@ impl SessionState {
 
 struct AttestConfig {
     require_attestation: bool,
+    require_platform_clean: bool,
+    reject_hypervisor: bool,
+    strict_invariants: bool,
+    min_shot_interval: Duration,
+    max_move_step: i32,
     allowed_text_hashes: HashSet<String>,
     daemon_key: u64,
     ttl: Duration,
@@ -236,6 +257,24 @@ impl ServerState {
         let require_attestation = env::var("AEGIS_REQUIRE_ATTESTATION")
             .map(|v| v.trim() == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
+        let require_platform_clean = env::var("AEGIS_REQUIRE_PLATFORM_CLEAN")
+            .map(|v| v.trim() == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let reject_hypervisor = env::var("AEGIS_REJECT_HYPERVISOR")
+            .map(|v| v.trim() == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let strict_invariants = env::var("AEGIS_STRICT_INVARIANTS")
+            .map(|v| v.trim() == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let min_shot_interval_ms = env::var("AEGIS_MIN_SHOT_INTERVAL_MS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(150);
+        let max_move_step = env::var("AEGIS_MAX_MOVE_STEP")
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(10);
 
         let mut allowed_text_hashes = HashSet::new();
         if let Ok(raw) = env::var("AEGIS_ALLOWED_TEXT_HASHES") {
@@ -290,6 +329,11 @@ impl ServerState {
             sessions: Mutex::new(HashMap::new()),
             attest: AttestConfig {
                 require_attestation,
+                require_platform_clean,
+                reject_hypervisor,
+                strict_invariants,
+                min_shot_interval: Duration::from_millis(min_shot_interval_ms),
+                max_move_step,
                 allowed_text_hashes,
                 daemon_key,
                 ttl: Duration::from_secs(ttl_secs),
@@ -331,7 +375,7 @@ async fn handle_client(stream: TcpStream, state: Arc<ServerState>) {
     let mut current_session_id: Option<u32> = None;
 
     let _ = writer
-        .write_all(b"BANNER AegisGuard-Arena-Server v0.5 (Remote Attestation Ready)\n")
+        .write_all(b"BANNER AegisGuard-Arena-Server v0.7 (Remote Attestation + Platform/Invariant Guard)\n")
         .await;
 
     while let Ok(Some(raw_line)) = read_line_bounded(&mut buf_reader, MAX_TCP_LINE_BYTES).await {
@@ -444,7 +488,10 @@ async fn handle_client(stream: TcpStream, state: Arc<ServerState>) {
                                         s.record_used_nonce(nonce);
 
                                         // Separate kernel flags (bits 0..7 and 16..31) from userspace guard flags (bits 8..15)
-                                        let guard_flags = (combined_flags >> 8) & 0xFF;
+                                        // Guard bit 7 (0x80) carries non-fatal Ring -1 hypervisor telemetry unless policy rejects it.
+                                        let raw_guard_flags = (combined_flags >> 8) & 0xFF;
+                                        let tamper_guard_flags = raw_guard_flags & !GUARD_FLAG_HYPERVISOR;
+                                        let hv_detected = (raw_guard_flags & GUARD_FLAG_HYPERVISOR) != 0;
                                         let kernel_flags = combined_flags & !0xFF00;
                                         let expected_kmac = compute_kernel_attest_mac(
                                             state.attest.daemon_key,
@@ -461,7 +508,7 @@ async fn handle_client(stream: TcpStream, state: Arc<ServerState>) {
 
                                         let failure: Option<&'static str> = if kernel_mac != expected_kmac {
                                             Some("ERR ATTEST_INVALID_KERNEL_MAC")
-                                        } else if guard_flags != 0 {
+                                        } else if tamper_guard_flags != 0 {
                                             Some("ERR ATTEST_GUARD_TAMPER")
                                         } else if (kernel_flags & KERNEL_FLAG_EBPF_ACTIVE) == 0 {
                                             Some("ERR ATTEST_EBPF_MISSING")
@@ -471,6 +518,13 @@ async fn handle_client(stream: TcpStream, state: Arc<ServerState>) {
                                             Some("ERR ATTEST_LKM_MISSING")
                                         } else if (kernel_flags & KERNEL_FLAG_VMA_CLEAN) == 0 {
                                             Some("ERR ATTEST_VMA_ANOMALY")
+                                        } else if state.attest.require_platform_clean
+                                            && ((kernel_flags & KERNEL_FLAG_IOMMU_ACTIVE) == 0
+                                                || (kernel_flags & KERNEL_FLAG_PCI_CLEAN) == 0)
+                                        {
+                                            Some("ERR ATTEST_PLATFORM_UNSAFE")
+                                        } else if state.attest.reject_hypervisor && hv_detected {
+                                            Some("ERR ATTEST_HYPERVISOR_DETECTED")
                                         } else if !state.attest.allowed_text_hashes.is_empty()
                                             && !state.attest.allowed_text_hashes.contains(&hash_hex)
                                         {
@@ -492,6 +546,7 @@ async fn handle_client(stream: TcpStream, state: Arc<ServerState>) {
                                         } else {
                                             s.attested = true;
                                             s.is_verified = true;
+                                            s.revoked = false;
                                             s.attest_count = s.attest_count.saturating_add(1);
                                             s.last_attested_at = Some(Instant::now());
                                             let blocked_ring0 = (kernel_flags >> 16) & 0xFFFF;
@@ -541,9 +596,12 @@ async fn handle_client(stream: TcpStream, state: Arc<ServerState>) {
                                 gate_err.to_string()
                             } else {
                                 let client_hp = parts.get(1).and_then(|v| v.parse::<i32>().ok());
+                                let client_ammo = parts.get(2).and_then(|v| v.parse::<i32>().ok());
                                 let client_score = parts.get(3).and_then(|v| v.parse::<i32>().ok());
+                                let client_verified = parts.get(4).and_then(|v| v.parse::<i32>().ok());
 
                                 let mut desync_note = String::new();
+                                let mut state_desync = false;
                                 if let Some(chp) = client_hp {
                                     if chp != s.hp {
                                         println!(
@@ -551,6 +609,17 @@ async fn handle_client(stream: TcpStream, state: Arc<ServerState>) {
                                             s.hp
                                         );
                                         desync_note = format!(" DESYNC_HP={chp}");
+                                        state_desync = true;
+                                    }
+                                }
+                                if let Some(cammo) = client_ammo {
+                                    if cammo != s.ammo {
+                                        println!(
+                                            "[server][ALERT] Session #{sid} AMMO mismatch: client={cammo} vs server={}",
+                                            s.ammo
+                                        );
+                                        desync_note.push_str(&format!(" DESYNC_AMMO={cammo}"));
+                                        state_desync = true;
                                     }
                                 }
                                 if let Some(cscore) = client_score {
@@ -560,14 +629,53 @@ async fn handle_client(stream: TcpStream, state: Arc<ServerState>) {
                                             s.score
                                         );
                                         desync_note.push_str(&format!(" DESYNC_SCORE={cscore}"));
+                                        state_desync = true;
+                                    }
+                                }
+                                if let Some(cver) = client_verified {
+                                    let expected_ver = if s.is_verified { 1 } else { 0 };
+                                    if cver != expected_ver {
+                                        println!(
+                                            "[server][ALERT] Session #{sid} VERIFIED mismatch: client={cver} vs server={expected_ver}"
+                                        );
+                                        desync_note.push_str(&format!(" DESYNC_VERIFIED={cver}"));
+                                        state_desync = true;
                                     }
                                 }
 
-                                if s.hp <= 0 {
+                                if state.attest.strict_invariants && state_desync {
+                                    s.invariant_violations = s.invariant_violations.saturating_add(1);
+                                    s.revoked = true;
+                                    s.attested = false;
+                                    s.is_verified = false;
+                                    println!(
+                                        "[server][INVARIANT-FAIL] Session #{sid} rejected SHOOT (out-of-band/state tamper:{desync_note}) -> SESSION_REVOKED"
+                                    );
+                                    format!("ERR INVARIANT_STATE_DESYNC{desync_note}")
+                                } else if state.attest.strict_invariants
+                                    && s.last_shot_at
+                                        .map(|ts| ts.elapsed() < state.attest.min_shot_interval)
+                                        .unwrap_or(false)
+                                {
+                                    let dt_ms = s
+                                        .last_shot_at
+                                        .map(|ts| ts.elapsed().as_millis())
+                                        .unwrap_or(0);
+                                    s.invariant_violations = s.invariant_violations.saturating_add(1);
+                                    println!(
+                                        "[server][INVARIANT-FAIL] Session #{sid} rapid-fire violation (dt={dt_ms}ms < {}ms)",
+                                        state.attest.min_shot_interval.as_millis()
+                                    );
+                                    format!(
+                                        "ERR INVARIANT_RATE_LIMIT DT_MS={dt_ms} MIN_MS={}",
+                                        state.attest.min_shot_interval.as_millis()
+                                    )
+                                } else if s.hp <= 0 {
                                     "ERR PLAYER_DEAD".to_string()
                                 } else if s.ammo <= 0 {
                                     "ERR OUT_OF_AMMO".to_string()
                                 } else {
+                                    s.last_shot_at = Some(Instant::now());
                                     s.ammo = s.ammo.saturating_sub(1);
                                     s.score = s.score.saturating_add(25);
                                     s.kills = s.kills.saturating_add(1);
@@ -611,6 +719,41 @@ async fn handle_client(stream: TcpStream, state: Arc<ServerState>) {
                         } else {
                             s.hp = (s.hp + 20).min(100);
                             format!("OK HEALED {}", s.format_state())
+                        }
+                    } else {
+                        "ERR NO_SESSION".to_string()
+                    }
+                }
+                None => "ERR NOT_AUTHENTICATED".to_string(),
+            },
+            "MOVE" => match current_session_id {
+                Some(sid) => {
+                    let mut guard = state.sessions.lock().await;
+                    if let Some(s) = guard.get_mut(&sid) {
+                        if let Err(gate_err) = s.check_attestation_gate(&state.attest) {
+                            gate_err.to_string()
+                        } else {
+                            let dx = parts.get(1).and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
+                            let dy = parts.get(2).and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
+                            let dist = dx.saturating_abs().saturating_add(dy.saturating_abs());
+                            if state.attest.strict_invariants && dist > state.attest.max_move_step {
+                                s.invariant_violations = s.invariant_violations.saturating_add(1);
+                                s.revoked = true;
+                                s.attested = false;
+                                s.is_verified = false;
+                                println!(
+                                    "[server][INVARIANT-FAIL] Session #{sid} speed/teleport violation (dx={dx} dy={dy} dist={dist} > max={}) -> SESSION_REVOKED",
+                                    state.attest.max_move_step
+                                );
+                                format!(
+                                    "ERR INVARIANT_SPEED_HACK DIST={dist} MAX={}",
+                                    state.attest.max_move_step
+                                )
+                            } else {
+                                s.pos_x = s.pos_x.saturating_add(dx);
+                                s.pos_y = s.pos_y.saturating_add(dy);
+                                format!("OK MOVED POS=({},{})", s.pos_x, s.pos_y)
+                            }
                         }
                     } else {
                         "ERR NO_SESSION".to_string()
@@ -671,8 +814,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind(&bind_addr).await?;
     let state = Arc::new(ServerState::from_env());
     println!(
-        "[server] AegisGuard authoritative server listening on {bind_addr} (require_attestation={} allowlist_entries={} ttl={}s)",
+        "[server] AegisGuard authoritative server listening on {bind_addr} (require_attestation={} require_platform={} reject_hv={} strict_invariants={} allowlist_entries={} ttl={}s)",
         state.attest.require_attestation,
+        state.attest.require_platform_clean,
+        state.attest.reject_hypervisor,
+        state.attest.strict_invariants,
         state.attest.allowed_text_hashes.len(),
         state.attest.ttl.as_secs()
     );

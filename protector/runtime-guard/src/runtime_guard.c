@@ -13,9 +13,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__x86_64__) || defined(__i386__)
+#include <cpuid.h>
+#endif
 
 __attribute__((used, aligned(8)))
 const AegisIntegrityStamp g_aegis_integrity_stamp = {
@@ -564,5 +568,207 @@ void aegis_guard_print_report(const AegisGuardReport *report) {
     if (report->flags & AEGIS_TAMPER_TEXT_HASH) {
         printf("[AEGIS-GUARD] Expected     : %s\n", exp_hex);
     }
+    fflush(stdout);
+}
+
+/* =========================================================================
+ * Phase 7: Ring -1 Hypervisor Detection (CPUID, DMI/ACPI, RDTSC+CPUID)
+ * ========================================================================= */
+
+static int cmp_u64(const void *a, const void *b) {
+    uint64_t va = *(const uint64_t *)a;
+    uint64_t vb = *(const uint64_t *)b;
+    return (va > vb) - (va < vb);
+}
+
+static bool contains_hv_keyword(const char *s) {
+    static const char *const kws[] = {
+        "qemu", "kvm", "bochs", "vmware", "virtualbox", "vbox",
+        "xen", "hyper-v", "microsoft corporation", "parallels",
+        "apple virtualization", "seabios", "ovmf", "edk ii", "bhyve"
+    };
+    if (!s || s[0] == '\0') return false;
+    for (size_t i = 0; i < sizeof(kws) / sizeof(kws[0]); ++i) {
+        if (strcasestr(s, kws[i]) != NULL) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void trim_trailing(char *s) {
+    size_t len = strlen(s);
+    while (len > 0 && (s[len - 1] == '\n' || s[len - 1] == '\r' || s[len - 1] == ' ' || s[len - 1] == '\t')) {
+        s[--len] = '\0';
+    }
+}
+
+static bool read_small_sysfs_file(const char *path, char *buf, size_t cap) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return false;
+    ssize_t n = read(fd, buf, cap - 1);
+    close(fd);
+    if (n <= 0) return false;
+    buf[n] = '\0';
+    trim_trailing(buf);
+    return buf[0] != '\0';
+}
+
+#if defined(__x86_64__)
+static inline uint64_t rdtsc_serialized_start(void) {
+    uint32_t lo = 0, hi = 0;
+    __asm__ __volatile__(
+        "lfence\n\t"
+        "rdtsc\n\t"
+        "lfence\n\t"
+        : "=a"(lo), "=d"(hi)
+        :
+        : "memory"
+    );
+    return ((uint64_t)hi << 32) | lo;
+}
+
+static inline uint64_t rdtsc_serialized_end(void) {
+    uint32_t lo = 0, hi = 0;
+    __asm__ __volatile__(
+        "lfence\n\t"
+        "rdtsc\n\t"
+        "lfence\n\t"
+        : "=a"(lo), "=d"(hi)
+        :
+        : "memory"
+    );
+    return ((uint64_t)hi << 32) | lo;
+}
+
+static void measure_vmexit_timing(AegisHypervisorReport *rep) {
+    enum { N = 200 };
+    uint64_t base_samples[N];
+    uint64_t cpuid_samples[N];
+
+    /* Warm up instruction cache and branch predictors */
+    for (int i = 0; i < 16; ++i) {
+        uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
+        __cpuid(0, eax, ebx, ecx, edx);
+        (void)eax;
+    }
+
+    for (int i = 0; i < N; ++i) {
+        uint64_t t0 = rdtsc_serialized_start();
+        volatile uint64_t dummy = (uint64_t)i * 3ULL + 7ULL;
+        (void)dummy;
+        uint64_t t1 = rdtsc_serialized_end();
+        base_samples[i] = (t1 >= t0) ? (t1 - t0) : 0;
+
+        uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
+        uint64_t c0 = rdtsc_serialized_start();
+        __asm__ __volatile__(
+            "cpuid"
+            : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+            : "a"(0u), "c"(0u)
+            : "memory"
+        );
+        uint64_t c1 = rdtsc_serialized_end();
+        cpuid_samples[i] = (c1 >= c0) ? (c1 - c0) : 0;
+    }
+
+    qsort(base_samples, N, sizeof(uint64_t), cmp_u64);
+    qsort(cpuid_samples, N, sizeof(uint64_t), cmp_u64);
+
+    rep->baseline_median_cyc = base_samples[N / 2];
+    rep->cpuid_min_cyc = cpuid_samples[0];
+    rep->cpuid_median_cyc = cpuid_samples[N / 2];
+    rep->cpuid_p90_cyc = cpuid_samples[(N * 9) / 10];
+    uint64_t denom = rep->baseline_median_cyc > 0 ? rep->baseline_median_cyc : 1;
+    rep->timing_ratio = (double)rep->cpuid_median_cyc / (double)denom;
+
+    /* Bare metal serialized CPUID is typically ~100-250 cycles; VM-exit trapping is ~700-5000+ cycles */
+    if (rep->cpuid_median_cyc >= 500ULL) {
+        rep->timing_anomaly = 1;
+    }
+}
+#endif
+
+uint32_t aegis_guard_check_hypervisor(AegisHypervisorReport *report) {
+    AegisHypervisorReport local;
+    AegisHypervisorReport *rep = report ? report : &local;
+    memset(rep, 0, sizeof(*rep));
+
+    /* 1. CPUID leaf 0x1 bit 31 & leaf 0x40000000 vendor string (x86_64) */
+#if defined(__x86_64__)
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    if (__get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
+        if ((ecx & (1u << 31)) != 0u) {
+            rep->cpuid_hv_present = 1;
+            unsigned int hv_eax = 0, hv_ebx = 0, hv_ecx = 0, hv_edx = 0;
+            __cpuid(0x40000000u, hv_eax, hv_ebx, hv_ecx, hv_edx);
+            (void)hv_eax;
+            memcpy(rep->hv_vendor + 0, &hv_ebx, 4);
+            memcpy(rep->hv_vendor + 4, &hv_ecx, 4);
+            memcpy(rep->hv_vendor + 8, &hv_edx, 4);
+            rep->hv_vendor[12] = '\0';
+            for (int i = 0; i < 12; ++i) {
+                unsigned char ch = (unsigned char)rep->hv_vendor[i];
+                if (ch != 0 && (ch < 32 || ch > 126)) {
+                    rep->hv_vendor[i] = '?';
+                }
+            }
+        }
+    }
+    /* 2. RDTSC + CPUID VM-exit timing side-channel */
+    measure_vmexit_timing(rep);
+#endif
+
+    /* 3. DMI/SMBIOS and ACPI artifacts (Linux sysfs) */
+    static const struct {
+        const char *label;
+        const char *path;
+    } dmi_files[] = {
+        { "sys_vendor",   "/sys/class/dmi/id/sys_vendor" },
+        { "product_name", "/sys/class/dmi/id/product_name" },
+        { "bios_vendor",  "/sys/class/dmi/id/bios_vendor" },
+        { "board_vendor", "/sys/class/dmi/id/board_vendor" },
+        { "chassis",      "/sys/class/dmi/id/chassis_vendor" },
+    };
+
+    char val[128];
+    for (size_t i = 0; i < sizeof(dmi_files) / sizeof(dmi_files[0]); ++i) {
+        if (read_small_sysfs_file(dmi_files[i].path, val, sizeof(val))) {
+            if (contains_hv_keyword(val)) {
+                rep->dmi_hv_artifact = 1;
+                size_t cur = strlen(rep->dmi_summary);
+                if (cur < sizeof(rep->dmi_summary) - 2) {
+                    snprintf(rep->dmi_summary + cur, sizeof(rep->dmi_summary) - cur,
+                             "%s%s=%s", cur > 0 ? "; " : "", dmi_files[i].label, val);
+                }
+            }
+        }
+    }
+
+    if (rep->cpuid_hv_present || rep->dmi_hv_artifact || rep->timing_anomaly) {
+        rep->detected = 1;
+    }
+    if (!rep->cpuid_hv_present && (rep->dmi_hv_artifact || rep->timing_anomaly)) {
+        rep->stealth_suspected = 1;
+    }
+
+    return rep->detected ? AEGIS_TAMPER_HYPERVISOR : AEGIS_OK;
+}
+
+void aegis_guard_print_hv_report(const AegisHypervisorReport *report) {
+    if (!report) return;
+    printf("[AEGIS-HV] STATUS=%s | cpuid_hv=%u vendor='%s' | dmi_hv=%u (%s) | rdtsc_cpuid_cyc(min=%" PRIu64 " med=%" PRIu64 " p90=%" PRIu64 " base=%" PRIu64 " ratio=%.1fx) timing_anomaly=%u stealth=%u\n",
+           report->detected ? "HYPERVISOR_DETECTED" : "NATIVE_OR_CLEAN",
+           report->cpuid_hv_present,
+           report->hv_vendor[0] ? report->hv_vendor : "none",
+           report->dmi_hv_artifact,
+           report->dmi_summary[0] ? report->dmi_summary : "none",
+           report->cpuid_min_cyc,
+           report->cpuid_median_cyc,
+           report->cpuid_p90_cyc,
+           report->baseline_median_cyc,
+           report->timing_ratio,
+           report->timing_anomaly,
+           report->stealth_suspected);
     fflush(stdout);
 }

@@ -25,6 +25,9 @@ redteam-suite/elf-patcher/elf-patcher
 redteam-suite/shellcode-injector/shellcode-injector
 redteam-suite/advanced-bypasses/legacy-guard-probe
 redteam-suite/advanced-bypasses/memfd-probe
+redteam-suite/hw-hv-sim/dma-sim/dma-sim
+redteam-suite/hw-hv-sim/hv-detect/hv-detect
+lab/qemu/.cache/
 
 # Python bytecode
 __pycache__/

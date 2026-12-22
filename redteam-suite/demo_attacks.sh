@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# AegisGuard Interactive Red vs. Blue Showcase (Phases 0-6, expanding in Phase 7)
+# AegisGuard Interactive Red vs. Blue Showcase (Phases 0-7, 15 scenarios)
 # Runs every attack first against the UNPROTECTED/LEGACY baseline (showing it succeed),
 # then against the PROTECTED/HARDENED AegisGuard stack (showing how and why it fails).
 #
@@ -31,6 +31,10 @@ PEERCRED_PROBE="./redteam-suite/advanced-bypasses/src/daemon_peercred_probe.py"
 LKM_KO="./kernel-guard/lkm/aegis_lkm.ko"
 EBPF_OBJ="./kernel-guard/ebpf-lsm/target/bpfel-unknown-none/release/aegis-ebpf"
 DAEMON_BIN="./kernel-guard/daemon/target/debug/aegis-daemon"
+DMA_SIM="./redteam-suite/hw-hv-sim/dma-sim/dma-sim"
+HV_DETECT="./redteam-suite/hw-hv-sim/hv-detect/hv-detect"
+QEMU_CTL="python3 lab/qemu/qemu_ctl.py"
+QEMU_DIR="/tmp/aegis-qemu"
 
 # ANSI colors (disabled automatically when output is not a TTY unless forced)
 if [ -t 1 ]; then
@@ -52,6 +56,8 @@ STRICT_SERVER_PID=""
 DAEMON_PID=""
 ACTIVE_CLIENT_PID=""
 HARNESS_PID=""
+QEMU_PID=""
+QEMU_MON_SOCK=""
 LOADED_LKM=0
 PRELOADED_LKM=0
 if lsmod | grep -q '^aegis_lkm '; then
@@ -75,6 +81,14 @@ wait_for_log() {
 }
 
 cleanup() {
+  if [ -n "${QEMU_MON_SOCK}" ] && [ -S "${QEMU_MON_SOCK}" ]; then
+    ${QEMU_CTL} monitor --mon "${QEMU_MON_SOCK}" --cmd "quit" >/dev/null 2>&1 || true
+  fi
+  if [ -n "${QEMU_PID}" ] && kill -0 "${QEMU_PID}" 2>/dev/null; then
+    sleep 0.2
+    kill "${QEMU_PID}" 2>/dev/null || true
+    wait "${QEMU_PID}" 2>/dev/null || true
+  fi
   for p in "${HARNESS_PID}" "${ACTIVE_CLIENT_PID}" "${STRICT_SERVER_PID}"; do
     if [ -n "${p}" ] && kill -0 "${p}" 2>/dev/null; then
       kill "${p}" 2>/dev/null || true
@@ -141,7 +155,7 @@ printf "Kernel: %s | Active LSMs: %s\n" "$(uname -r)" "$(cat /sys/kernel/securit
 # ============================================================================
 # SCENARIO 1: Static ELF .text Patching
 # ============================================================================
-banner "SCENARIO 1/12 — Static ELF .text Patching (verify_license_key bypass)"
+banner "SCENARIO 1/15 — Static ELF .text Patching (verify_license_key bypass)"
 
 phase_before
 "${ELF_PATCHER}" "${BASELINE_BIN}" "${TMP_DIR}/baseline.patched" verify_license_key | sed 's/^/  /'
@@ -164,7 +178,7 @@ maybe_pause
 # ============================================================================
 # SCENARIO 2: LD_PRELOAD / GOT-PLT Hooking (Normal + Stealth Env-Wipe)
 # ============================================================================
-banner "SCENARIO 2/12 — LD_PRELOAD & libc GOT/PLT Hooking (Stealth Mode)"
+banner "SCENARIO 2/15 — LD_PRELOAD & libc GOT/PLT Hooking (Stealth Mode)"
 
 phase_before
 printf "  Running baseline with LD_PRELOAD=libhook.so (intercepts libc send()):\n"
@@ -186,7 +200,7 @@ maybe_pause
 # ============================================================================
 # SCENARIO 3: Static Reverse Engineering (Strings & CFG Obfuscation + Bytecode VM)
 # ============================================================================
-banner "SCENARIO 3/12 — Static Reverse Engineering (Strings, CFG & Virtualization)"
+banner "SCENARIO 3/15 — Static Reverse Engineering (Strings, CFG & Virtualization)"
 
 phase_before
 printf "  Searching baseline .rodata for secret strings:\n"
@@ -214,7 +228,7 @@ maybe_pause
 # ============================================================================
 # SCENARIO 4: External Memory Read/Write (/proc/<pid>/mem + process_vm_readv)
 # ============================================================================
-banner "SCENARIO 4/12 — External Memory Tampering (/proc/pid/mem & process_vm_readv)"
+banner "SCENARIO 4/15 — External Memory Tampering (/proc/pid/mem & process_vm_readv)"
 
 phase_before
 FIFO1="${TMP_DIR}/c1.in"
@@ -261,7 +275,7 @@ maybe_pause
 # ============================================================================
 # SCENARIO 5: Live GDB Attach + Software Breakpoint (0xCC) + SIGSTOP Freeze
 # ============================================================================
-banner "SCENARIO 5/12 — GDB Debugging, 0xCC Breakpoints & External SIGSTOP"
+banner "SCENARIO 5/15 — GDB Debugging, 0xCC Breakpoints & External SIGSTOP"
 
 phase_before
 printf "  Launching unprotected baseline under GDB with 'break verify_license_key':\n"
@@ -303,7 +317,7 @@ maybe_pause
 # ============================================================================
 # SCENARIO 6: Anonymous Executable Memory (RWX & W^X) + Untrusted /tmp Library
 # ============================================================================
-banner "SCENARIO 6/12 — Anonymous Executable Memory (RWX / W^X) & Untrusted Library"
+banner "SCENARIO 6/15 — Anonymous Executable Memory (RWX / W^X) & Untrusted Library"
 
 phase_before
 printf "  Without Phase 4 LKM VMA inspection, anonymous executable code runs silently:\n"
@@ -363,7 +377,7 @@ maybe_pause
 # ============================================================================
 # SCENARIO 7: Re-Stamping & Killed Kernel Guard vs. Phase 5 Remote Attestation
 # ============================================================================
-banner "SCENARIO 7/12 — Re-Stamped Client & Unloaded LKM vs. Remote Attestation"
+banner "SCENARIO 7/15 — Re-Stamped Client & Unloaded LKM vs. Remote Attestation"
 
 phase_before
 RESTAMPED_BIN="${TMP_DIR}/aegis-client-restamped"
@@ -423,7 +437,7 @@ maybe_pause
 # ============================================================================
 # SCENARIO 8: Daemon Socket Spoofing vs. SO_PEERCRED (Phase 6 Purple Team)
 # ============================================================================
-banner "SCENARIO 8/12 — Daemon Socket Spoofing (UNPROTECT / ATTEST_REPORT) vs. SO_PEERCRED"
+banner "SCENARIO 8/15 — Daemon Socket Spoofing (UNPROTECT / ATTEST_REPORT) vs. SO_PEERCRED"
 
 if ! lsmod | grep -q '^aegis_lkm '; then
   sudo insmod "${LKM_KO}"
@@ -474,7 +488,7 @@ maybe_pause
 # ============================================================================
 # SCENARIO 9: TracerPid:0 Process-Name Spoofing vs. Hardened /proc Parser
 # ============================================================================
-banner "SCENARIO 9/12 — TracerPid:0 Process-Name Spoofing vs. Hardened /proc Parser"
+banner "SCENARIO 9/15 — TracerPid:0 Process-Name Spoofing vs. Hardened /proc Parser"
 
 phase_before
 cp "${LEGACY_PROBE}" "${TMP_DIR}/TracerPid:0"
@@ -497,7 +511,7 @@ maybe_pause
 # ============================================================================
 # SCENARIO 10: Ring-3 .so Allowlist Evasion vs. realpath() Canonicalization
 # ============================================================================
-banner "SCENARIO 10/12 — Ring-3 .so Allowlist Evasion vs. realpath() Canonicalization"
+banner "SCENARIO 10/15 — Ring-3 .so Allowlist Evasion vs. realpath() Canonicalization"
 
 cp "${HOOK_SO}" "${TMP_TRAVERSAL_LIB}"
 cp "${HOOK_SO}" "${TMP_VDSO_LIB}"
@@ -524,7 +538,7 @@ maybe_pause
 # ============================================================================
 # SCENARIO 11: Fileless memfd_create + dlopen vs. LKM & Remote Attestation
 # ============================================================================
-banner "SCENARIO 11/12 — Fileless memfd_create + dlopen vs. LKM & Remote Attestation"
+banner "SCENARIO 11/15 — Fileless memfd_create + dlopen vs. LKM & Remote Attestation"
 
 phase_before
 printf "  Loading benign shared library purely from anonymous RAM via memfd_create + dlopen(/proc/self/fd/N):\n"
@@ -554,7 +568,7 @@ maybe_pause
 # ============================================================================
 # SCENARIO 12: Startup TOCTOU Race (t=0) vs. Ring-0 lsm/bprm_check_security
 # ============================================================================
-banner "SCENARIO 12/12 — Startup TOCTOU Window (t=0) vs. lsm/bprm_check_security"
+banner "SCENARIO 12/15 — Startup TOCTOU Window (t=0) vs. lsm/bprm_check_security"
 
 phase_before
 FIFO_T1="${TMP_DIR}/toctou1.in"
@@ -597,8 +611,159 @@ wait "${ACTIVE_CLIENT_PID}" || true
 ACTIVE_CLIENT_PID=""
 
 explain "Registering a PID from userspace after launch leaves a startup TOCTOU race window where an external reader can attach before PROTECT arrives. Phase 6 adds a 4th Ring-0 eBPF LSM hook (lsm/bprm_check_security) that inspects bprm->file->f_inode->i_ino inside execve() and inserts the new TGID into PROTECTED_PIDS synchronously before the first userspace instruction runs."
+maybe_pause
+
+# ============================================================================
+# PHASE 7 QEMU LAB SETUP (Scenarios 13-15)
+# ============================================================================
+stop_demo_qemu() {
+  if [ -n "${QEMU_MON_SOCK}" ] && [ -S "${QEMU_MON_SOCK}" ]; then
+    ${QEMU_CTL} monitor --mon "${QEMU_MON_SOCK}" --cmd "quit" >/dev/null 2>&1 || true
+  fi
+  if [ -n "${QEMU_PID}" ] && kill -0 "${QEMU_PID}" 2>/dev/null; then
+    sleep 0.2
+    kill "${QEMU_PID}" 2>/dev/null || true
+    wait "${QEMU_PID}" 2>/dev/null || true
+  fi
+  QEMU_PID=""
+  QEMU_MON_SOCK=""
+}
+
+bash lab/qemu/build-initramfs.sh "${QEMU_DIR}" >/dev/null
+
+RAM_Q1="${TMP_DIR}/demo_q1.ram"
+SER_Q1="${TMP_DIR}/demo_q1.ser"
+MON_Q1="${TMP_DIR}/demo_q1.mon"
+QEMU_MON_SOCK="${MON_Q1}"
+bash lab/qemu/run-qemu.sh \
+  --profile unsafe --out-dir "${QEMU_DIR}" --ram-mb 512 \
+  --ram-file "${RAM_Q1}" --serial-sock "${SER_Q1}" --mon-sock "${MON_Q1}" \
+  > "${TMP_DIR}/demo_q1.log" 2>&1 &
+QEMU_PID=$!
+${QEMU_CTL} wait-boot --serial "${SER_Q1}" --timeout 120 >/dev/null
+
+${QEMU_CTL} exec --serial "${SER_Q1}" --timeout 45 --cmd '
+insmod /aegis/aegis_lkm.ko
+HASH="$(/aegis/aegis-client --print-text-hash)"
+/aegis/aegis-daemon --ebpf /aegis/aegis-ebpf --socket /tmp/aegis.sock --protect-exec /aegis/aegis-client >/tmp/daemon.log 2>&1 &
+for _ in $(seq 1 60); do grep -q "READY — Ring-0" /tmp/daemon.log && break; sleep 0.2; done
+AEGIS_BIND=127.0.0.1:7771 AEGIS_REQUIRE_ATTESTATION=1 AEGIS_ALLOWED_TEXT_HASHES="${HASH}" /aegis/aegis-server >/tmp/s1.log 2>&1 &
+AEGIS_BIND=127.0.0.1:7772 AEGIS_REQUIRE_ATTESTATION=1 AEGIS_STRICT_INVARIANTS=1 AEGIS_MIN_SHOT_INTERVAL_MS=200 AEGIS_MAX_MOVE_STEP=10 AEGIS_ALLOWED_TEXT_HASHES="${HASH}" /aegis/aegis-server >/tmp/s2.log 2>&1 &
+AEGIS_BIND=127.0.0.1:7773 AEGIS_REQUIRE_ATTESTATION=1 AEGIS_REQUIRE_PLATFORM_CLEAN=1 AEGIS_ALLOWED_TEXT_HASHES="${HASH}" /aegis/aegis-server >/tmp/s3.log 2>&1 &
+AEGIS_BIND=127.0.0.1:7774 AEGIS_REQUIRE_ATTESTATION=1 AEGIS_REJECT_HYPERVISOR=1 AEGIS_ALLOWED_TEXT_HASHES="${HASH}" /aegis/aegis-server >/tmp/s4.log 2>&1 &
+for f in s1 s2 s3 s4; do for _ in $(seq 1 40); do grep -q "listening on" "/tmp/${f}.log" && break; sleep 0.1; done; done
+' >/dev/null
+
+# ============================================================================
+# SCENARIO 13: Out-of-Band Physical RAM DMA Tampering vs. Server Invariants
+# ============================================================================
+banner "SCENARIO 13/15 — Out-of-Band Physical RAM DMA (QEMU) vs. Server Invariants"
+
+phase_before
+printf "  Inside QEMU guest (eBPF LSM + LKM + Attestation active), software mem-reader is blocked,\n"
+printf "  but EXTERNAL dma-sim writes directly to guest physical RAM with ZERO Ring-0 alerts:\n"
+${QEMU_CTL} exec --serial "${SER_Q1}" --timeout 45 --cmd '
+mkfifo /tmp/d13a.in
+/aegis/aegis-client --host 127.0.0.1 --port 7771 --player dma_demo --daemon-sock /tmp/aegis.sock --attest </tmp/d13a.in >/tmp/d13a.log 2>&1 &
+echo $! > /tmp/d13a.pid
+exec 3>/tmp/d13a.in
+for _ in $(seq 1 60); do grep -q "OK ATTESTED" /tmp/d13a.log && break; sleep 0.2; done
+/aegis/mem-reader "$(cat /tmp/d13a.pid)" 2>&1 || true
+' | sed 's/^/    /'
+"${DMA_SIM}" --ram-file "${RAM_Q1}" --expect-hp 100 --set-hp 9999 --set-ammo 99 --set-score 133700 | sed 's/^/    /'
+${QEMU_CTL} exec --serial "${SER_Q1}" --timeout 30 --cmd '
+printf "local\nguard\nshoot\nquit\n" >&3
+exec 3>&-
+wait "$(cat /tmp/d13a.pid)" 2>/dev/null || true
+grep -E "\[LOCAL\]|STATUS: CLEAN|OK HIT" /tmp/d13a.log | tail -n 4
+' | sed 's/^/    /'
+
+phase_after
+printf "  Same DMA write against Phase 7 strict server (AEGIS_STRICT_INVARIANTS=1) + behavioral checks:\n"
+${QEMU_CTL} exec --serial "${SER_Q1}" --timeout 45 --cmd '
+mkfifo /tmp/d13b.in
+/aegis/aegis-client --host 127.0.0.1 --port 7772 --player dma_strict --daemon-sock /tmp/aegis.sock --attest </tmp/d13b.in >/tmp/d13b.log 2>&1 &
+echo $! > /tmp/d13b.pid
+exec 4>/tmp/d13b.in
+for _ in $(seq 1 60); do grep -q "OK ATTESTED" /tmp/d13b.log && break; sleep 0.2; done
+' >/dev/null
+"${DMA_SIM}" --ram-file "${RAM_Q1}" --expect-hp 100 --set-hp 9999 --set-ammo 99 --set-score 133700 | grep "DMA-WRITE" | sed 's/^/    /'
+${QEMU_CTL} exec --serial "${SER_Q1}" --timeout 30 --cmd '
+printf "shoot\nshoot\nquit\n" >&4
+exec 4>&-
+wait "$(cat /tmp/d13b.pid)" 2>/dev/null || true
+grep -E "ERR INVARIANT_|ERR SESSION_REVOKED" /tmp/d13b.log
+printf "shoot\nshoot\nmove 50 50\nquit\n" | /aegis/aegis-client --host 127.0.0.1 --port 7772 --player speed_test --daemon-sock /tmp/aegis.sock --attest 2>&1 | grep -E "ERR INVARIANT_"
+' | sed 's/^/    /'
+
+explain "Unmediated physical RAM / PCIe DMA writes bypass the CPU MMU and never invoke Linux syscalls or LSM hooks, so Ring-0 stays silent (0 new alerts) and .text stays CLEAN. Phase 7 proves this hardware boundary directly in QEMU and compensates at the authoritative server with strict state-desync rejection (ERR INVARIANT_STATE_DESYNC -> SESSION_REVOKED), shot cooldown enforcement (ERR INVARIANT_RATE_LIMIT), and movement-velocity bounds (ERR INVARIANT_SPEED_HACK)."
+maybe_pause
+
+# ============================================================================
+# SCENARIO 14: Unprotected PCIe Bus & Rogue DMA Device vs. Virtual Intel VT-d IOMMU
+# ============================================================================
+banner "SCENARIO 14/15 — Unmediated PCIe Bus & Rogue Device vs. Virtual Intel VT-d IOMMU"
+
+phase_before
+printf "  QEMU profile=unsafe (no IOMMU, rogue PCIe DMA device edu 1234:11e8 attached):\n"
+${QEMU_CTL} exec --serial "${SER_Q1}" --timeout 45 --cmd '
+/aegis/aegis-daemon --audit-platform-only || true
+printf "quit\n" | /aegis/aegis-client --host 127.0.0.1 --port 7773 --player plat_bad --daemon-sock /tmp/aegis.sock --attest 2>&1 | grep "ERR ATTEST_"
+' | sed 's/^/    /'
+
+# Also run Scenario 15 stealth test on QEMU 1 before shutting it down to avoid a 3rd boot
+S15_STEALTH_BEFORE="$(${QEMU_CTL} exec --serial "${SER_Q1}" --timeout 45 --cmd '/aegis/hv-detect --cpuid-only')"
+S15_STEALTH_AFTER="$(${QEMU_CTL} exec --serial "${SER_Q1}" --timeout 45 --cmd '
+/aegis/hv-detect --samples 200 || true
+printf "quit\n" | /aegis/aegis-client --host 127.0.0.1 --port 7774 --player hv_bad --daemon-sock /tmp/aegis.sock --attest 2>&1 | grep "ERR ATTEST_"
+')"
+
+stop_demo_qemu
+
+phase_after
+SER_Q2="${TMP_DIR}/demo_q2.ser"
+MON_Q2="${TMP_DIR}/demo_q2.mon"
+QEMU_MON_SOCK="${MON_Q2}"
+bash lab/qemu/run-qemu.sh \
+  --profile iommu --out-dir "${QEMU_DIR}" --ram-mb 512 \
+  --serial-sock "${SER_Q2}" --mon-sock "${MON_Q2}" \
+  > "${TMP_DIR}/demo_q2.log" 2>&1 &
+QEMU_PID=$!
+${QEMU_CTL} wait-boot --serial "${SER_Q2}" --timeout 120 >/dev/null
+
+printf "  QEMU profile=iommu (Intel VT-d IOMMU active, intel_iommu=on, clean PCIe allowlist):\n"
+${QEMU_CTL} exec --serial "${SER_Q2}" --timeout 60 --cmd '
+insmod /aegis/aegis_lkm.ko
+HASH="$(/aegis/aegis-client --print-text-hash)"
+/aegis/aegis-daemon --ebpf /aegis/aegis-ebpf --socket /tmp/aegis.sock --protect-exec /aegis/aegis-client >/tmp/daemon.log 2>&1 &
+for _ in $(seq 1 60); do grep -q "READY — Ring-0" /tmp/daemon.log && break; sleep 0.2; done
+AEGIS_BIND=127.0.0.1:7775 AEGIS_REQUIRE_ATTESTATION=1 AEGIS_REQUIRE_PLATFORM_CLEAN=1 AEGIS_ALLOWED_TEXT_HASHES="${HASH}" /aegis/aegis-server >/tmp/s5.log 2>&1 &
+for _ in $(seq 1 40); do grep -q "listening on" /tmp/s5.log && break; sleep 0.1; done
+/aegis/aegis-daemon --audit-platform-only
+printf "quit\n" | /aegis/aegis-client --host 127.0.0.1 --port 7775 --player plat_ok --daemon-sock /tmp/aegis.sock --attest 2>&1 | grep "OK ATTESTED"
+' | sed 's/^/    /'
+stop_demo_qemu
+
+explain "Without an active IOMMU, any PCIe bus-mastering card can read or write arbitrary host physical RAM. Phase 7 adds platform telemetry in aegis-daemon auditing /sys/kernel/iommu_groups, /proc/cmdline, and /sys/bus/pci/devices against a vendor:device allowlist — rejecting unsafe hosts (1234:11e8 + IOMMU_INACTIVE -> ERR ATTEST_PLATFORM_UNSAFE) while passing VT-d isolated guests (PLATFORM_CLEAN -> OK ATTESTED)."
+maybe_pause
+
+# ============================================================================
+# SCENARIO 15: Ring -1 Hypervisor Stealth Evasion vs. Multi-Signal Detection
+# ============================================================================
+banner "SCENARIO 15/15 — Ring -1 Hypervisor Stealth (-hypervisor) vs. Multi-Signal Detection"
+
+phase_before
+printf "  QEMU launched with '-cpu max,-hypervisor' hides CPUID leaf 0x1 bit 31, fooling naive CPUID-only checks:\n"
+printf "%s\n" "${S15_STEALTH_BEFORE}" | sed 's/^/    /'
+
+phase_after
+printf "  15a) Multi-signal hv-detect inside stealth QEMU (exposes QEMU DMI + BOCHS ACPI + rejects ATTEST):\n"
+printf "%s\n" "${S15_STEALTH_AFTER}" | sed 's/^/    /'
+printf "  15b) Hardware VT-x Ring -1 reference on Lima vz (real VM-exit cycle spike vs. ~116 cyc bare metal):\n"
+"${HV_DETECT}" --samples 200 2>&1 | sed 's/^/    /' || true
+
+explain "Single-signal CPUID bit-31 checks are trivially bypassed by Ring -1 hypervisors ('-cpu max,-hypervisor'). Phase 7 combines CPUID leaf 0x40000000, DMI/SMBIOS, ACPI OEM headers (BOCHS BXPC), and serialized RDTSC+CPUID VM-exit timing (~116 cycles bare metal vs. ~6,800-7,700 cycles under Apple VZ hardware VT-x) so stealth hypervisors are caught and rejected when AEGIS_REJECT_HYPERVISOR=1."
 
 printf "\n%s========================================================================%s\n" "${GREEN}${BOLD}" "${RESET}"
-printf "%s Demo complete (Phases 0-6, 12 scenarios). Upcoming Phase 7 will add%s\n" "${GREEN}${BOLD}" "${RESET}"
-printf "%s QEMU PCIe DMA and Ring -1 hypervisor boundary simulation labs.%s\n" "${GREEN}${BOLD}" "${RESET}"
+printf "%s Demo complete (ALL 8 PHASES: 0-7, 15 Red vs. Blue scenarios validated)!%s\n" "${GREEN}${BOLD}" "${RESET}"
 printf "%s========================================================================%s\n" "${GREEN}${BOLD}" "${RESET}"

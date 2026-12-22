@@ -58,8 +58,8 @@ aegis-guard/
 ├── Makefile                         # Host VM orchestration (Lima) & guest Linux build/test targets
 ├── lab/
 │   ├── lima.yaml                    # Ubuntu 24.04 Linux VM definition (Apple Virtualization.framework / vz)
-│   ├── qemu/                        # Dedicated QEMU lab for Phase 7 DMA/hypervisor tests (planned)
-│   └── setup-vm.sh                  # Installs clang/llvm 18, rustup, bpf-linker, headers, bpftool, gdb + pwndbg
+│   ├── qemu/                        # Phase 7: QEMU initramfs builder, runner (unsafe/iommu), and serial/monitor controller
+│   └── setup-vm.sh                  # Installs clang/llvm 18, rustup, bpf-linker, headers, bpftool, gdb + pwndbg, qemu-system-x86
 ├── target-app/
 │   ├── client/                      # C++20 TCP client (aegis-client-baseline + protected aegis-client)
 │   └── server/                      # Authoritative Rust + Tokio TCP server & attestation verifier
@@ -79,18 +79,18 @@ aegis-guard/
 │   ├── ld-preload-hook/             # Phase 1: libc send() hooking (normal & stealth env-wipe)
 │   ├── shellcode-injector/          # Phase 4: RWX, W^X anonymous exec & /tmp untrusted library harness
 │   ├── advanced-bypasses/           # Phase 6: SO_PEERCRED probe, legacy guard comparison probe & memfd_create + dlopen harness
-│   ├── test_phase0.sh .. test_phase6.sh # Automated regression suites per phase
-│   ├── test_all.sh                  # Consolidated Phases 0–6 validation matrix (`make test-all`)
-│   ├── demo_attacks.sh              # Side-by-side Red vs. Blue showcase (12 scenarios, `make demo`)
-│   └── hw-hv-sim/                   # Phase 7 (planned): QEMU physical-RAM DMA reader & hypervisor timing lab
+│   ├── test_phase0.sh .. test_phase7.sh # Automated regression suites per phase
+│   ├── test_all.sh                  # Consolidated Phases 0–7 validation matrix (`make test-all`)
+│   ├── demo_attacks.sh              # Side-by-side Red vs. Blue showcase (15 scenarios, `make demo`)
+│   └── hw-hv-sim/                   # Phase 7: QEMU physical-RAM DMA simulator (`dma-sim`) & Ring -1 hypervisor detector (`hv-detect`)
 └── docs/
     ├── plan.md                      # This roadmap
     ├── part2-roadmap.md             # Post-Phase 7 roadmap (Windows driver, 2D/3D game, dashboard)
     ├── re-comparison.md             # Baseline vs. protected reverse-engineering comparison
-    ├── relatorio_aegisguard.md      # Living academic-style report in European Portuguese (updated every phase)
+    ├── relatorio_aegisguard.md      # Academic-style report in European Portuguese (v1.0)
     ├── relatorio_aegisguard.pdf     # Generated A4 PDF report (`make report-pdf`)
     ├── scripts/export_pdf.py        # Academic PDF exporter (WeasyPrint + SVG diagram)
-    └── threat-model.md              # Phase 7 (planned): Red vs. Blue matrix and remaining threat boundaries
+    └── threat-model.md              # Phase 7: final Red vs. Blue matrix and remaining threat boundaries
 ```
 
 ## 3. Development stack (macOS host to Linux VM)
@@ -98,7 +98,7 @@ aegis-guard/
 | Tool or technology | Role |
 | :--- | :--- |
 | Lima (`limactl`) | Ubuntu 24.04 Linux VM (`x86_64` or `aarch64`) in `lab/lima.yaml` with `CONFIG_BPF_LSM=y` and writable `virtiofs` mount (Phases 0–6) |
-| QEMU and dedicated Linux kernel | Planned for Phase 7 out-of-band physical-RAM DMA and Ring -1 hypervisor experiments |
+| QEMU (`qemu-system-x86_64` 8.2.2) | Phase 7 out-of-band physical-RAM DMA (`memory-backend-file` + QMP/HMP `xp`), virtual Intel VT-d IOMMU, and Ring -1 hypervisor lab |
 | Rust (`cargo`, `aya`, `bpf-linker`) | Authoritative TCP server, privileged telemetry daemon, eBPF LSM hooks, and attestation protocol |
 | C / C++20 and Clang/LLVM 18 | Target client, LLVM 18 obfuscation pass plugin, custom bytecode VM, `runtime-guard`, and LKM |
 | Ghidra, GDB (`pwndbg`), `objdump`, `readelf` | Reverse engineering and before/after validation across each defense layer |
@@ -184,20 +184,15 @@ Delivered and validated (`make test-phase6`, `make test-all`, and Scenarios 8–
   5. Startup TOCTOU race (`t=0` before `PROTECT`): reproduced `/proc/<pid>/mem` access at `t=0` before manual `PROTECT`, then closed the window in Ring 0 with a 4th eBPF LSM hook `lsm/bprm_check_security` + `AUTO_PROTECT_INODES` BPF map (`aegis-daemon --protect-exec <bin>` / `AUTO_PROTECT_BIN`), resolving `BPRM_FILE_OFF=64`, `FILE_F_INODE_OFF=168`, and `INODE_I_INO_OFF=80` from BTF to auto-insert the new TGID inside `execve()` before the first userspace instruction runs (`AUTO_PROTECTED`, `EPERM` at `t=0`, `OK ATTESTED` with zero manual `PROTECT`).
 - Consolidated regression runner `redteam-suite/test_all.sh` (`make test-all`, 7/7 phases passing) and 12-scenario side-by-side showcase in `redteam-suite/demo_attacks.sh`.
 
-### Phase 7 (Next): Simulated DMA/hardware and hypervisor (Ring -1) lab
+### Phase 7 (Done): Simulated DMA/hardware and hypervisor (Ring -1) lab
 
 Goal: Explore the real-world boundary where Ring-0 anti-cheats stop being sufficient by simulating hardware/DMA memory access and Ring -1 hypervisor introspection in a controlled QEMU lab, then building realistic detection signals and server-side compensations.
 
-Deliverables:
-- Simulated DMA / out-of-band physical RAM attack (`redteam-suite/hw-hv-sim/dma-sim`):
-  - Inside a QEMU Linux guest running the full AegisGuard stack (Phases 1 to 5 active), uses QEMU's out-of-band physical memory access (monitor `pmemsave`/`xp` or QEMU GDB stub outside the guest kernel) to locate and read/modify `g_player_state` (`AEGIS_ST`) directly in guest RAM without triggering any Ring-0 eBPF LSM or LKM hook.
-  - Demonstrates concretely why software-only Ring-0 hooks cannot block unmediated DMA reads.
-  - Mitigations and detection signals implemented:
-    1. Platform IOMMU and PCIe device audit in `kernel-guard` (verifying `/sys/kernel/iommu_groups`, `intel_iommu` / `amd_iommu` boot parameters, and scanning `/sys/bus/pci/devices` against an allowlist of expected vendor/device IDs to flag unexpected PCIe DMA endpoints).
-    2. Strict server-side authority and invariant checks in `target-app/server` (rejecting client-reported state mismatches, impossible action rates, and unattested claims even when client RAM is altered out of band).
-- Simulated hypervisor / Ring -1 detection lab (`redteam-suite/hw-hv-sim/hv-detect`):
-  - Compares native vs. virtualized/intercepting hypervisor execution in QEMU/KVM.
-  - Detection signals implemented in `runtime-guard` / `kernel-guard`:
-    1. `CPUID` leaf `0x1` bit 31 (hypervisor present bit) and leaf `0x40000000` hypervisor vendor string (`KVMKVMKVM`, `TCGTCGTCGTCG`, `VMwareVMware`, `VBoxVBoxVBox`), plus DMI/SMBIOS and ACPI artifact checks.
-    2. `RDTSC` + `CPUID` VM-exit timing side-channel: measures cycle latency of a serializing VM-exiting `CPUID` instruction against a non-exiting arithmetic baseline (on bare metal ~100 to 250 cycles vs. ~1,000 to 5,000+ cycles under an intercepting hypervisor), documenting calibration noise and false-positive tradeoffs.
-- Final honest threat model (`docs/threat-model.md`): consolidates every tested attack (blocked, mitigated after bypass, and residual out-of-scope threats such as pre-boot rootkits, malicious signed drivers, true bare-metal FPGA DMA with spoofed PCI IDs, and symbolic execution with `angr` against the VM).
+Delivered and validated (`make test-phase7`, `make test-all` 8/8, and Scenarios 13–15 of `make demo`):
+- `lab/qemu/` (`build-initramfs.sh`, `run-qemu.sh`, `qemu_ctl.py`): boots the host Linux `6.8.0-155-generic` kernel with `CONFIG_BPF_LSM=y` and `CONFIG_INTEL_IOMMU=y` into a minimal BusyBox initramfs packing the full AegisGuard stack (`aegis-client`, `aegis-server`, `aegis-daemon`, `aegis-ebpf`, `aegis_lkm.ko`, `mem-reader`, `hv-detect`) under two profiles: `unsafe` (Q35 without IOMMU, rogue PCIe DMA device `-device edu` `1234:11e8`, stealth `-cpu max,-hypervisor`, shared `memory-backend-file`) and `iommu` (Q35 with virtual Intel VT-d `-device intel-iommu,intremap=on` and `intel_iommu=on iommu=pt`).
+- `redteam-suite/hw-hv-sim/dma-sim`: scans and modifies guest physical RAM (`g_player_state` magic `"AEGIS_ST"`, verified via QEMU monitor `xp /4wx`) from outside the QEMU guest (`HP: 100 -> 9999`, `AMMO: 10 -> 99`, `SCORE: 0 -> 133700`) with zero Ring-0 eBPF/LKM alerts and `CLEAN` `.text` SHA-256 while software `mem-reader` inside the guest still fails with `EPERM`.
+- Mitigations and detection signals:
+  1. Platform IOMMU and PCIe allowlist audit (`kernel-guard/daemon/src/platform.rs`, `PLATFORM_AUDIT`, `--audit-platform-only`, `KERNEL_FLAG_IOMMU_ACTIVE` & `KERNEL_FLAG_PCI_CLEAN` in `ATTEST_REPORT`): flags `IOMMU_INACTIVE|UNTRUSTED_PCI_DEVICE` (`1234:11e8`) on `unsafe` (`ERR ATTEST_PLATFORM_UNSAFE` under `AEGIS_REQUIRE_PLATFORM_CLEAN=1`) and passes `PLATFORM_CLEAN` (`2` IOMMU groups, `4/4` PCIe devices IOMMU-bound) on `iommu` (`OK ATTESTED`).
+  2. Strict server-side authority and behavioral invariants (`target-app/server`, `AEGIS_STRICT_INVARIANTS=1`): rejects out-of-band state tampering (`ERR INVARIANT_STATE_DESYNC` -> `ERR SESSION_REVOKED`), rapid-fire bursts (`ERR INVARIANT_RATE_LIMIT`), and impossible movement steps (`MOVE` -> `ERR INVARIANT_SPEED_HACK`).
+  3. Multi-signal Ring -1 hypervisor detection (`protector/runtime-guard` `aegis_guard_check_hypervisor` + `redteam-suite/hw-hv-sim/hv-detect`): combines `CPUID` leaf `0x1` bit 31 / leaf `0x40000000`, DMI/SMBIOS, ACPI OEM table headers (`BOCHS BXPC`), and serialized `RDTSC+CPUID` VM-exit timing (`116` cyc bare metal macOS vs. `6,830–7,712` cyc Lima `vz` VT-x vs. `54–56` cyc QEMU TCG), exposing `-cpu max,-hypervisor` stealth evasion (`STEALTH_HYPERVISOR_DETECTED`, `ERR ATTEST_HYPERVISOR_DETECTED` under `AEGIS_REJECT_HYPERVISOR=1`).
+- Final honest threat model (`docs/threat-model.md`) and academic report `v1.0` (`docs/relatorio_aegisguard.md` + `.pdf`).

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# AegisGuard Consolidated Regression Suite (Phases 0-6)
+# AegisGuard Consolidated Regression Suite (Phases 0-7)
 # Runs every phase validation script in sequence and prints a Red vs. Blue summary matrix.
 set -euo pipefail
 
@@ -14,13 +14,14 @@ PHASES=(
   "Phase 4|LKM Maple Tree VMA Scanner (RWX, W^X, /tmp Libs)|redteam-suite/test_phase4.sh"
   "Phase 5|Cryptographic Remote Attestation (Kernel + VM + Server)|redteam-suite/test_phase5.sh"
   "Phase 6|Purple Team Hardening (SO_PEERCRED, Parser, realpath, memfd, bprm)|redteam-suite/test_phase6.sh"
+  "Phase 7|QEMU Lab (DMA Physical RAM, VT-d IOMMU/PCIe, Ring -1 HV, Invariants)|redteam-suite/test_phase7.sh"
 )
 
 RESULTS=()
 FAILURES=0
 
 echo "========================================================================"
-echo " AegisGuard — Full Validation Suite (Phases 0 through 6)"
+echo " AegisGuard — Full Validation Suite (Phases 0 through 7)"
 echo " Kernel: $(uname -r) | LSMs: $(cat /sys/kernel/security/lsm)"
 echo "========================================================================"
 
@@ -41,7 +42,7 @@ done
 
 echo ""
 echo "========================================================================"
-echo " AegisGuard — Consolidated Test Summary (Phases 0-6)"
+echo " AegisGuard — Consolidated Test Summary (Phases 0-7)"
 echo "========================================================================"
 printf "  %-8s  %-6s  %-5s  %s\n" "PHASE" "STATUS" "TIME" "COVERAGE"
 printf "  %-8s  %-6s  %-5s  %s\n" "--------" "------" "-----" "------------------------------------------------------------"
@@ -56,4 +57,4 @@ if [ "${FAILURES}" -ne 0 ]; then
   exit 1
 fi
 
-echo " RESULT: ALL 7 PHASES (0-6) PASSED!"
+echo " RESULT: ALL 8 PHASES (0-7) PASSED!"

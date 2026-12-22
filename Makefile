@@ -43,6 +43,8 @@ HARNESS_BIN     := redteam-suite/shellcode-injector/shellcode-injector
 DUMMY_SO        := redteam-suite/shellcode-injector/libdummy_untrusted.so
 LEGACY_PROBE    := redteam-suite/advanced-bypasses/legacy-guard-probe
 MEMFD_PROBE     := redteam-suite/advanced-bypasses/memfd-probe
+DMA_SIM_BIN     := redteam-suite/hw-hv-sim/dma-sim/dma-sim
+HV_DETECT_BIN   := redteam-suite/hw-hv-sim/hv-detect/hv-detect
 
 BTF_OFFSETS_RS  := kernel-guard/ebpf-lsm/src/btf_offsets.rs
 BTF_VMLINUX     := $(wildcard /sys/kernel/btf/vmlinux)
@@ -58,7 +60,7 @@ LKM_KO          := $(LKM_DIR)/aegis_lkm.ko
         build-client-baseline build-client build-server build-redteam \
         build-ebpf build-daemon build-lkm build-kernel-guard \
         run-server run-client run-daemon demo report-pdf \
-        test-phase0 test-phase1 test-phase2 test-phase3 test-phase4 test-phase5 test-phase6 test-all clean
+        test-phase0 test-phase1 test-phase2 test-phase3 test-phase4 test-phase5 test-phase6 test-phase7 test-all clean
 
 help:
 	@echo "AegisGuard — Makefile targets:"
@@ -83,8 +85,9 @@ help:
 	@echo "    make test-phase4   Run Phase 4 validation (LKM Maple Tree VMA scanner: RWX, W^X, untrusted /tmp lib)"
 	@echo "    make test-phase5   Run Phase 5 validation (Cryptographic remote attestation: Kernel + VM + Server)"
 	@echo "    make test-phase6   Run Phase 6 validation (Purple Team: SO_PEERCRED, TracerPid spoof, realpath, memfd, bprm_check)"
-	@echo "    make test-all      Run full consolidated validation suite across Phases 0–6"
-	@echo "    make demo          Run side-by-side Red vs. Blue showcase (12 scenarios: before vs. after defenses)"
+	@echo "    make test-phase7   Run Phase 7 validation (QEMU DMA physical-RAM lab, VT-d IOMMU/PCIe audit, Ring -1 hv-detect, server invariants)"
+	@echo "    make test-all      Run full consolidated validation suite across Phases 0–7"
+	@echo "    make demo          Run side-by-side Red vs. Blue showcase (15 scenarios: before vs. after defenses)"
 	@echo "    make report-pdf    Export docs/relatorio_aegisguard.md to academic A4 PDF (docs/relatorio_aegisguard.pdf)"
 	@echo "    make clean         Remove compiled binaries and build artifacts"
 
@@ -184,7 +187,7 @@ build-server:
 	$(CARGO) build --manifest-path $(SERVER_MANIFEST)
 
 # --- Red Team Suite & Validation Harnesses ---
-build-redteam: $(MEM_READER_BIN) $(ELF_PATCHER_BIN) $(HOOK_SO) $(HARNESS_BIN) $(DUMMY_SO) $(LEGACY_PROBE) $(MEMFD_PROBE)
+build-redteam: $(MEM_READER_BIN) $(ELF_PATCHER_BIN) $(HOOK_SO) $(HARNESS_BIN) $(DUMMY_SO) $(LEGACY_PROBE) $(MEMFD_PROBE) $(DMA_SIM_BIN) $(HV_DETECT_BIN)
 
 $(MEM_READER_BIN): redteam-suite/mem-reader/src/main.c
 	@echo "[build] Compiling redteam-suite/mem-reader..."
@@ -215,6 +218,14 @@ $(LEGACY_PROBE): redteam-suite/advanced-bypasses/src/legacy_guard_probe.c $(GUAR
 $(MEMFD_PROBE): redteam-suite/advanced-bypasses/src/memfd_probe.c
 	@echo "[build] Compiling Phase 6 memfd_create + dlopen probe ($(MEMFD_PROBE))..."
 	$(CC) $(CFLAGS) redteam-suite/advanced-bypasses/src/memfd_probe.c -ldl -o $@
+
+$(DMA_SIM_BIN): redteam-suite/hw-hv-sim/dma-sim/src/main.c
+	@echo "[build] Compiling Phase 7 out-of-band physical RAM DMA simulator ($(DMA_SIM_BIN))..."
+	$(CC) $(CFLAGS) redteam-suite/hw-hv-sim/dma-sim/src/main.c -o $@
+
+$(HV_DETECT_BIN): redteam-suite/hw-hv-sim/hv-detect/src/main.c
+	@echo "[build] Compiling Phase 7 Ring -1 hypervisor detector ($(HV_DETECT_BIN))..."
+	$(CC) $(CFLAGS) redteam-suite/hw-hv-sim/hv-detect/src/main.c -o $@
 
 # --- Phase 3 & 4: Ring-0 eBPF LSM (Rust/Aya), LKM (C Maple Tree) & Daemon ---
 build-kernel-guard: build-ebpf build-daemon build-lkm
@@ -271,6 +282,9 @@ test-phase5: build
 test-phase6: build
 	bash redteam-suite/test_phase6.sh
 
+test-phase7: build
+	bash redteam-suite/test_phase7.sh
+
 test-all: build
 	bash redteam-suite/test_all.sh
 
@@ -291,7 +305,7 @@ clean:
 	      $(CLIENT_BASELINE) $(CLIENT_BASELINE).patched \
 	      $(CLIENT_BIN) $(CLIENT_BIN).patched \
 	      $(MEM_READER_BIN) $(ELF_PATCHER_BIN) $(HOOK_SO) $(HARNESS_BIN) $(DUMMY_SO) \
-	      $(LEGACY_PROBE) $(MEMFD_PROBE)
+	      $(LEGACY_PROBE) $(MEMFD_PROBE) $(DMA_SIM_BIN) $(HV_DETECT_BIN)
 	rm -rf $(VM_DIR)/tools/__pycache__
 	$(MAKE) -C $(LKM_DIR) clean 2>/dev/null || true
 	$(CARGO) clean --manifest-path $(SERVER_MANIFEST) 2>/dev/null || true

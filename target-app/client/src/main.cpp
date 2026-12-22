@@ -301,6 +301,7 @@ void print_help() {
               << "  local              Show only local memory state (reflects external /proc/pid/mem edits)\n"
               << "  info               Print PID and key memory addresses for GDB/RE lab\n"
               << "  guard              Run userspace runtime-guard integrity & anti-debug checks\n"
+              << "  hv                 Run Phase 7 Ring -1 hypervisor detection (CPUID, DMI, RDTSC)\n"
               << "  attest             Run Phase 5 cryptographic remote attestation (Kernel + VM + Server)\n"
               << "  token <hex_nonce>  Compute integrity attestation token inside Bytecode VM\n"
               << "  shoot              Fire at arena target (updates local & server state)\n"
@@ -358,6 +359,10 @@ bool perform_remote_attestation(aegis::TcpClient& client, const std::string& dae
 #ifdef AEGIS_ENABLE_RUNTIME_GUARD
     AegisGuardReport report{};
     guard_flags = aegis_guard_check_all(&report);
+    AegisHypervisorReport hv_rep{};
+    if (aegis_guard_check_hypervisor(&hv_rep) != AEGIS_OK) {
+        guard_flags |= AEGIS_TAMPER_HYPERVISOR;
+    }
     if (aegis_guard_get_text_hash(text_hash) != 0) {
         guard_flags |= AEGIS_TAMPER_TEXT_HASH;
     }
@@ -479,6 +484,16 @@ int main(int argc, char** argv) {
                 print_protected_banner(0);
             }
             return ok ? 0 : 42;
+        } else if (arg == "--hv-audit") {
+#ifdef AEGIS_ENABLE_RUNTIME_GUARD
+            AegisHypervisorReport hv{};
+            uint32_t hv_flags = aegis_guard_check_hypervisor(&hv);
+            aegis_guard_print_hv_report(&hv);
+            return hv_flags == AEGIS_OK ? 0 : 1;
+#else
+            std::cerr << "[client] runtime-guard disabled in baseline build.\n";
+            return 1;
+#endif
         } else if (arg == "--vm-token" && i + 1 < argc) {
             if (!enforce_runtime_guard(false)) {
                 return 42;
@@ -613,6 +628,14 @@ int main(int argc, char** argv) {
             if (!enforce_runtime_guard(true)) {
                 return 42;
             }
+        } else if (cmd == "hv") {
+#ifdef AEGIS_ENABLE_RUNTIME_GUARD
+            AegisHypervisorReport hv{};
+            aegis_guard_check_hypervisor(&hv);
+            aegis_guard_print_hv_report(&hv);
+#else
+            std::cout << "[AEGIS-HV] Disabled in unprotected baseline build.\n";
+#endif
         } else if (cmd == "attest") {
             if (!enforce_runtime_guard(false)) {
                 return 42;
@@ -740,8 +763,24 @@ int main(int argc, char** argv) {
             }
             int dx = 0, dy = 0;
             iss >> dx >> dy;
-            g_player_state.pos_x = saturating_add_i32(g_player_state.pos_x, dx);
-            g_player_state.pos_y = saturating_add_i32(g_player_state.pos_y, dy);
+            std::ostringstream req;
+            req << "MOVE " << dx << " " << dy;
+            try {
+                client.send_line(req.str());
+            } catch (const std::exception& ex) {
+                std::cerr << "[client] Connection lost: " << ex.what() << "\n";
+                break;
+            }
+            if (auto resp = client.recv_line()) {
+                std::cout << "[SERVER] " << *resp << "\n";
+                if (resp->rfind("OK ", 0) == 0) {
+                    g_player_state.pos_x = saturating_add_i32(g_player_state.pos_x, dx);
+                    g_player_state.pos_y = saturating_add_i32(g_player_state.pos_y, dy);
+                }
+            } else {
+                std::cerr << "[client] Server closed connection.\n";
+                break;
+            }
             print_local_state();
         } else if (cmd == "unlock") {
             if (!enforce_runtime_guard(false)) {

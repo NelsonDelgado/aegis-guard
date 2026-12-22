@@ -106,7 +106,7 @@ ARCHITECTURE_SVG = """
   <rect x="556" y="178" width="196" height="82" rx="6" fill="#ffffff" stroke="#b45309" stroke-width="1.3"/>
   <text x="654" y="200" text-anchor="middle" class="node-title" style="fill:#78350f;">DMA Físico e Hipervisor</text>
   <text x="654" y="216" text-anchor="middle" class="node-sub">Leitura RAM fora do Ring 0</text>
-  <text x="654" y="230" text-anchor="middle" class="node-sub">Anel Ring -1 (QEMU/KVM)</text>
+  <text x="654" y="230" text-anchor="middle" class="node-sub">Anel Ring -1 (QEMU / Intel VT-d)</text>
   <text x="654" y="244" text-anchor="middle" class="node-sub">Sinais: IOMMU, CPUID, RDTSC</text>
 
   <line x1="556" y1="219" x2="526" y2="219" stroke="#b45309" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arrow-dashed)"/>
@@ -558,6 +558,8 @@ def inject_table_colgroups(html_str: str) -> str:
                 return ["19%", "14%", "15%", "29%", "23%"]
             return ["20%", "20%", "20%", "20%", "20%"]
         if n == 6:
+            if "ambiente" in first:
+                return ["22%", "14%", "18%", "11%", "17%", "18%"]
             if first == "id":
                 return ["6%", "27%", "9%", "10%", "12%", "36%"]
         return None
@@ -724,8 +726,8 @@ def enhance_body_html(body_md: str) -> str:
         "Acrónimos e Abreviaturas",
         "Índice",
         "1. Introdução",
-        "9. Limitações atuais e fronteiras de confiança",
-        "10. Conclusões preliminares",
+        "9. Modelo de ameaças, limitações e fronteiras de confiança",
+        "10. Conclusões finais",
         "Referências",
     ]:
         html = html.replace(

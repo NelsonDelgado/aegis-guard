@@ -50,6 +50,9 @@ setup_system() {
     libssl-dev \
     zstd \
     netcat-openbsd \
+    busybox-static \
+    qemu-system-x86 \
+    pciutils \
     linux-tools-common \
     linux-tools-generic
 

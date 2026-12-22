@@ -1,6 +1,6 @@
 # AegisGuard: Arquitetura de Anti-Tamper e Anti-Cheat em Kernel Linux
 
-**Relatório Técnico Evolutivo (Fases 0 a 6 concluídas; Fase 7 em desenvolvimento)**
+**Relatório Técnico Final — Parte 1 (Fases 0 a 7 concluídas e validadas, v1.0)**
 
 **Autor:** Nelson Delgado, n.º 123525  
 **Área:** Tecnologias Digitais e Segurança da Informação  
@@ -13,8 +13,8 @@
 | v0.3 | Conclusão da Fase 3 | Fases 0, 1, 2 e 3 (validadas em laboratório) | Concluída |
 | v0.4 | Conclusão da Fase 4 | Acrescenta LKM (Maple Tree VMA `/dev/aegis`) e validação de `RWX`, `W^X` e bibliotecas não confiáveis | Concluída |
 | v0.5 | Conclusão da Fase 5 | Acrescenta atestação remota criptográfica (Servidor Rust ↔ VM de bytecode ↔ Telemetria de kernel) e auditoria técnica pré-Fase 6 | Concluída |
-| v0.6 | Conclusão da Fase 6 | Acrescenta suite Red Team/Purple Team (5 bypasses reais, `SO_PEERCRED`, parser `/proc`, `realpath()`, `memfd_create` e `lsm/bprm_check_security`), `make test-all` e 12 cenários em `make demo` | Atual |
-| v1.0 (prevista) | Conclusão da Fase 7 | Acrescenta laboratório QEMU (DMA/hipervisor) e modelo de ameaças final | Planeada |
+| v0.6 | Conclusão da Fase 6 | Acrescenta suite Red Team/Purple Team (5 bypasses reais, `SO_PEERCRED`, parser `/proc`, `realpath()`, `memfd_create` e `lsm/bprm_check_security`), `make test-all` e 12 cenários em `make demo` | Concluída |
+| v1.0 | Conclusão da Fase 7 (Parte 1 completa) | Acrescenta laboratório QEMU (DMA em RAM física, Intel VT-d IOMMU/PCIe, deteção de hipervisor Ring -1 e invariantes no servidor), `make test-all` (8/8), 15 cenários em `make demo` e modelo de ameaças final (`docs/threat-model.md`) | Atual |
 
 ---
 
@@ -24,7 +24,7 @@ Os programas que correm no computador de um utilizador, como videojogos competit
 
 O projeto **AegisGuard** estuda, constrói e valida estas duas camadas num laboratório controlado em Linux, sempre contra uma aplicação cliente-servidor de autoria própria dentro de máquinas virtuais isoladas. A metodologia segue ciclos iterativos de ataque e defesa: primeiro executa-se um ataque real contra o programa desprotegido para observar a falha; depois implementa-se a camada defensiva correspondente; por fim repete-se exatamente o mesmo ataque para comprovar o bloqueio ou a deteção.
 
-Este documento acompanha a evolução do projeto fase a fase. Foi escrito para dois perfis de leitura em simultâneo. Cada capítulo abre com uma explicação em linguagem corrente, apoiada em analogias do dia a dia, para que qualquer pessoa sem formação em informática compreenda o que está em causa. De seguida apresenta o detalhe técnico completo, com arquitetura, estruturas internas do sistema Linux, métricas reais de engenharia reversa e resultados experimentais das Fases 0 a 6. Até ao momento foram concluídas sete etapas: a criação do laboratório e dos ataques de base (Fase 0), a autoproteção em espaço de utilizador (Fase 1), a ofuscação de compilador e máquina virtual de bytecode (Fase 2), o bloqueio de acessos externos no kernel através de eBPF LSM em Rust (Fase 3), o módulo de kernel Linux em C para inspeção de áreas de memória virtual via Maple Tree (Fase 4), o protocolo de atestação remota criptográfica entre servidor, VM de bytecode e telemetria de kernel (Fase 5) e o ciclo adversário Purple Team com cinco provas de conceito de evasão e respetivo endurecimento em Ring 3 e Ring 0 (Fase 6). A Fase 7 irá estender o sistema à simulação de ataques de hardware e hipervisor em QEMU.
+Este documento acompanha a evolução completa da Parte 1 do projeto, fase a fase. Foi escrito para dois perfis de leitura em simultâneo. Cada capítulo abre com uma explicação em linguagem corrente, apoiada em analogias do dia a dia, para que qualquer pessoa sem formação em informática compreenda o que está em causa. De seguida apresenta o detalhe técnico completo, com arquitetura, estruturas internas do sistema Linux, métricas reais de engenharia reversa e resultados experimentais das oito fases (Fases 0 a 7): a criação do laboratório e dos ataques de base (Fase 0), a autoproteção em espaço de utilizador (Fase 1), a ofuscação de compilador e máquina virtual de bytecode (Fase 2), o bloqueio de acessos externos no kernel através de eBPF LSM em Rust (Fase 3), o módulo de kernel Linux em C para inspeção de áreas de memória virtual via Maple Tree (Fase 4), o protocolo de atestação remota criptográfica entre servidor, VM de bytecode e telemetria de kernel (Fase 5), o ciclo adversário Purple Team com cinco provas de conceito de evasão e respetivo endurecimento em Ring 3 e Ring 0 (Fase 6) e o laboratório QEMU para simulação de ataques DMA em RAM física, auditoria IOMMU/PCIe, deteção de hipervisores em Ring -1 e invariantes autoritativos no servidor (Fase 7), encerrando com o modelo de ameaças final.
 
 **Palavras-chave:** Anti-Tamper, Anti-Cheat, Segurança em Linux, Engenharia Reversa, LLVM, Máquina Virtual de Bytecode, eBPF LSM, Red Team, Defesa em Profundidade.
 
@@ -36,13 +36,16 @@ Para facilitar a leitura tanto a público não técnico como a leitores especial
 
 | Acrónimo | Significado | Explicação simples |
 | :--- | :--- | :--- |
+| ACPI | Advanced Configuration and Power Interface | Tabelas de firmware usadas pelo sistema operativo para descobrir hardware e gestão de energia |
 | API | Application Programming Interface | Conjunto de funções que um programa chama para pedir tarefas a outro programa ou ao sistema operativo |
 | ASLR | Address Space Layout Randomization | Técnica do sistema operativo que coloca o programa em endereços de memória diferentes a cada arranque |
 | BTF | BPF Type Format | Metadados internos do kernel Linux que descrevem a posição exata de cada campo nas suas estruturas |
 | CFF | Control Flow Flattening | Técnica de ofuscação que desfaz a ordem normal do código e o transforma num labirinto de saltos |
 | CFG | Control Flow Graph | Mapa visual dos caminhos e decisões que uma função pode seguir durante a execução |
 | CPU | Central Processing Unit | Processador principal do computador, responsável por executar as instruções dos programas |
+| CPUID | CPU Identification | Instrução do processador x86 que devolve capacidades de hardware e sinaliza se corre sob um hipervisor |
 | DMA | Direct Memory Access | Acesso direto à memória RAM por dispositivos físicos (como placas PCIe), sem passar pelo processador |
+| DMI / SMBIOS | Desktop Management Interface / System Management BIOS | Informação de identificação do fabricante da máquina e da BIOS exposta pelo firmware |
 | eBPF | Extended Berkeley Packet Filter | Tecnologia que permite correr programas verificados e seguros dentro do kernel Linux |
 | ELF | Executable and Linkable Format | Formato padrão dos ficheiros executáveis e bibliotecas em sistemas Linux |
 | GDB | GNU Debugger | Ferramenta usada para pausar programas, inspecionar a memória passo a passo e alterar o seu comportamento |
@@ -58,6 +61,7 @@ Para facilitar a leitura tanto a público não técnico como a leitores especial
 | PID | Process Identifier | Número único atribuído pelo sistema operativo a cada programa em execução |
 | PoC | Proof of Concept | Prova de conceito: pequeno programa criado para demonstrar de forma controlada um ataque ou defesa |
 | RAM | Random Access Memory | Memória volátil onde os programas guardam dados e instruções enquanto estão a correr |
+| RDTSC | Read Time-Stamp Counter | Instrução x86 que lê o contador de ciclos de relógio do processador para medições de latência |
 | RE | Reverse Engineering (Engenharia Reversa) | Processo de analisar um programa já compilado para perceber como funciona internamente |
 | Ring 0 / 3 / -1 | Anéis de privilégio do processador | Níveis de autoridade: Ring 3 (aplicações comuns), Ring 0 (kernel), Ring -1 (hipervisor) |
 | RWX | Read, Write, Execute | Permissões de memória que permitem ler, escrever e executar código na mesma zona (risco elevado) |
@@ -66,6 +70,7 @@ Para facilitar a leitura tanto a público não técnico como a leitores especial
 | TOCTOU | Time-of-Check to Time-of-Use | Condição de corrida em que um estado muda entre o instante em que é verificado e o instante em que é usado |
 | VM | Virtual Machine (Máquina Virtual) | Tanto um computador simulado (Lima/QEMU) como um interpretador interno de código ofuscado |
 | VMA | Virtual Memory Area | Região contígua da memória virtual de um processo, com permissões e origem próprias |
+| VT-d | Intel Virtualization Technology for Directed I/O | Implementação Intel de IOMMU que isola acessos DMA de placas PCIe por tabela de páginas |
 
 ---
 
@@ -98,14 +103,14 @@ Para facilitar a leitura tanto a público não técnico como a leitores especial
    6.5. Fase 4: Módulo de kernel Linux (LKM) para inspeção Maple Tree VMA  
    6.6. Fase 5: Atestação remota criptográfica (Kernel, VM de Bytecode e Servidor)  
    6.7. Fase 6: Suite Red Team avançada e ciclo Purple Team  
-   6.8. Fase em desenvolvimento (Fase 7)  
+   6.8. Fase 7: Laboratório QEMU de DMA físico, IOMMU/PCIe, hipervisor Ring -1 e invariantes no servidor  
 7. Aplicação a casos simulados: demonstração Antes vs. Depois  
 8. Avaliação da solução, indicadores e reavaliação de risco  
    8.1. Métricas de engenharia reversa e desempenho  
-   8.2. Matriz consolidada de validação (Fases 0 a 6)  
+   8.2. Matriz consolidada de validação (Fases 0 a 7)  
    8.3. Reavaliação qualitativa do risco  
-9. Limitações atuais e fronteiras de confiança  
-10. Conclusões preliminares  
+9. Modelo de ameaças, limitações e fronteiras de confiança  
+10. Conclusões finais  
 Referências  
 
 ---
@@ -290,11 +295,11 @@ flowchart TD
 
 ### 5.2. Principais decisões de engenharia e justificação
 
-A tabela seguinte documenta as principais opções arquiteturais tomadas até à Fase 6, comparando cada escolha com a alternativa descartada.
+A tabela seguinte documenta as principais opções arquiteturais tomadas ao longo das Fases 0 a 7, comparando cada escolha com a alternativa descartada.
 
 | Decisão adotada | Alternativa considerada | Justificação técnica |
 | :--- | :--- | :--- |
-| Aplicação-alvo em terminal (C++20 + Rust TCP) | Jogo gráfico 2D/3D com motor completo desde a Fase 0 | Mantém o executável ELF compacto (`33 184` B de `.text` na Fase 6), sem ruído de bibliotecas gráficas no Ghidra, GDB ou na lista de VMAs. A evolução para jogo 2D/3D fica reservada para a Parte 2. |
+| Aplicação-alvo em terminal (C++20 + Rust TCP) | Jogo gráfico 2D/3D com motor completo desde a Fase 0 | Mantém o executável ELF compacto (`36 064` B de `.text` na Fase 7), sem ruído de bibliotecas gráficas no Ghidra, GDB ou na lista de VMAs. A evolução para jogo 2D/3D fica reservada para a Parte 2. |
 | eBPF LSM em Rust/Aya para bloqueio em Ring 0 (Fases 3 e 6) | Fazer todo o bloqueio de `ptrace`, `/proc` e `execve` num módulo LKM em C | Os programas eBPF LSM são verificados pelo kernel antes de correrem, preservam códigos de erro de LSMs anteriores (`prev_ret`), agregam contadores via `PerCpuArray` e permitem auto-proteger executáveis no próprio `execve()` (`lsm/bprm_check_security`). O LKM em C fica reservado para a inspeção Maple Tree VMA (Fase 4). |
 | Autenticação `SO_PEERCRED` sobre socket Unix `0666` (Fase 6) | Fechar o socket em `0600` (apenas `root`) ou confiar no PID declarado no texto | O cliente corre sem privilégios de `root` e precisa de pedir `ATTEST_REPORT` para si próprio. Validar `peer_uid` e `peer_pid` diretamente junto do kernel via `SO_PEERCRED` restringe comandos administrativos a `root` e impede pedidos `ATTEST_REPORT` em nome de terceiros sem exigir `setuid` no cliente. |
 | Travessia Maple Tree (`for_each_vma`) via LKM `/dev/aegis` com `kvzalloc` | Ler `/proc/<pid>/maps` a partir do daemon em espaço de utilizador | Um leitor em espaço de utilizador pode ser enganado por *hooks* ou competir com bloqueios do próprio eBPF; no kernel, `mmap_read_lock_killable` sobre `mm_struct` lê diretamente o estado real das VMAs, alocando o pedido (`9 016` B) com `kvzalloc` para preservar a *stack* do kernel. |
@@ -303,6 +308,7 @@ A tabela seguinte documenta as principais opções arquiteturais tomadas até à
 | VM de bytecode com tabela de 18 *opcodes* aleatória por build | Conjunto fixo de instruções virtuais | Obriga um analista a reaprender o mapeamento de instruções em cada nova compilação do binário e impede a reutilização direta de descompiladores estáticos. |
 | Dois executáveis lado a lado (`aegis-client-baseline` e `aegis-client`) | Substituir o binário desprotegido pelo protegido | Permite comparar objetivamente o mesmo ataque antes e depois da defesa, tanto nos testes automatizados como no Ghidra e na demonstração `make demo`. |
 | Duplo MAC na atestação (MAC do daemon em Ring 0 + MAC da VM de bytecode + lista branca `.text` no servidor) | Confiar apenas num selo local ou num único token do cliente | Impede que resselar localmente o binário, desligar o `aegis-daemon`, descarregar o LKM ou repetir pacotes antigos passe pela validação do servidor (cobrindo os 256 bits completos de `.text`). |
+| Arranque direto do kernel Linux `6.8.0-155-generic` em QEMU com `initramfs` minimalista dentro da VM `aegis` (Fase 7) | Instalar QEMU no macOS e manter uma segunda imagem completa de disco Ubuntu | Reutiliza exatamente o mesmo kernel e metadados BTF da VM Lima (`aegis_lkm.ko` e `aegis-ebpf` carregam sem divergência ABI), arranca em ~10–15 s sob TCG e mantém `make test-all` e `make demo` autocontidos num único ambiente Linux. |
 
 ### 5.3. Faseamento do projeto (Fases 0 a 7)
 
@@ -315,7 +321,7 @@ A tabela seguinte documenta as principais opções arquiteturais tomadas até à
 | 4 | Módulo de kernel LKM em C (inspeção Maple Tree VMA `/dev/aegis`, lista branca) e harness de validação | R6 | Concluída |
 | 5 | Atestação remota criptográfica (Servidor Rust ↔ VM de bytecode ↔ Telemetria de kernel) | R1 (resselagem), R7 | Concluída |
 | 6 | Suite Red Team avançada (`SO_PEERCRED`, `TracerPid:0`, `realpath()`, `memfd_create`, `bprm_check_security`) e ciclo Purple Team | R1, R2, R4, R5, R6, R7 | Concluída |
-| 7 | Laboratório QEMU de DMA físico simulado e deteção de hipervisor em Ring -1 + modelo de ameaças | R8 | Próxima fase |
+| 7 | Laboratório QEMU de DMA físico simulado (`dma-sim`), auditoria Intel VT-d IOMMU/PCIe, deteção de hipervisor Ring -1 (`hv-detect`), invariantes no servidor e modelo de ameaças final | R8 | Concluída |
 
 ---
 
@@ -591,11 +597,61 @@ A execução integral de `make test-all` concluiu com **7/7 fases aprovadas (Fas
 
 ---
 
-### 6.8. Fase em desenvolvimento (Fase 7)
+### 6.8. Fase 7: Laboratório QEMU de DMA físico, IOMMU/PCIe, hipervisor Ring -1 e invariantes no servidor
 
-Resta uma fase final do plano Linux (`docs/plan.md`) antes da entrega da versão `v1.0` do relatório:
+#### Explicação simples
 
-- **Fase 7 (próxima — Fronteira física e hipervisores):** laboratório QEMU dedicado para simulação de acesso físico à RAM fora de banda (DMA) e deteção de hipervisores em Ring -1 (`CPUID`, DMI, canal lateral de temporização `RDTSC` + `CPUID`, auditoria IOMMU/PCIe e autoridade estrita do servidor), culminando no modelo de ameaças final (`docs/threat-model.md`).
+Até à Fase 6, todas as defesas viviam dentro do programa (Ring 3) ou dentro do núcleo do sistema operativo (Ring 0). Mas há uma pergunta inevitável em segurança ofensiva: o que acontece se o atacante atuar **abaixo** do próprio sistema operativo?
+
+Imagine um banco cujo cofre tem portas blindadas e câmaras de vigilância em todos os corredores (o Ring 0). Um ladrão que entre pela porta da frente ou tente forçar uma fechadura é travado de imediato. Mas se alguém escavar um túnel por baixo do edifício e mexer diretamente nas notas dentro do cofre (uma placa PCIe com acesso direto à memória RAM física, ou **DMA**), ou se construir uma réplica inteira do banco dentro de um estúdio controlado (um **hipervisor em Ring -1**), as câmaras nos corredores nunca disparam nenhum alarme.
+
+A Fase 7 constrói esse cenário real dentro de um laboratório **QEMU**. Primeiro comprova-se o limite do Ring 0: mesmo com todos os ganchos eBPF LSM, o módulo LKM e a atestação ativos, um programa externo altera diretamente a RAM física do cliente (`HP` passa para `9999` e `SCORE` para `133700`) sem gerar um único alerta no kernel. Depois implementam-se as três contramedidas usadas na prática por sistemas modernos: (1) verificar se o hardware tem **IOMMU** ativo e auditar todas as placas PCIe ligadas ao barramento, (2) combinar múltiplos sinais (`CPUID`, DMI/ACPI e latência temporal `RDTSC`) para expor hipervisores mesmo quando tentam esconder-se, e (3) fazer o **servidor autoritativo** rejeitar qualquer ação incompatível com a física e o estado oficial do jogo, revogando a sessão comprometida.
+
+#### Detalhe técnico e implementação
+
+1. **Laboratório QEMU minimalista e determinístico (`lab/qemu/`):**
+   - `lab/qemu/build-initramfs.sh` gera um `initramfs.cpio.gz` leve (`20` MB, com `busybox-static`, bibliotecas partilhadas canónicas sob `/usr/lib` e todos os binários compilados do AegisGuard: `aegis-client`, `aegis-server`, `aegis-daemon`, `aegis-ebpf`, `aegis_lkm.ko`, `mem-reader` e `hv-detect`) e arranca diretamente o kernel `6.8.0-155-generic` (`CONFIG_BPF_LSM=y`, `CONFIG_INTEL_IOMMU=y`, `CONFIG_IRQ_REMAP=y`) em QEMU `8.2.2`.
+   - `lab/qemu/run-qemu.sh` suporta dois perfis reproduzíveis controlados por `lab/qemu/qemu_ctl.py` sobre sockets série e monitor HMP:
+     - **`unsafe`**: máquina `q35` sem IOMMU, placa PCIe educativa de DMA do QEMU (`-device edu`, `vendor=0x1234`, `device=0x11e8`), modo furtivo `-cpu max,-hypervisor` (oculta o bit 31 da folha `CPUID 0x1`) e memória física exposta fora do guest via `-object memory-backend-file,id=ram0,size=512M,...,share=on`.
+     - **`iommu`**: máquina `q35,kernel-irqchip=split` com Intel VT-d virtual (`-device intel-iommu,intremap=on`), parâmetros de arranque `intel_iommu=on iommu=pt`, barramento PCIe limpo e `CPUID` normal (`-cpu max`).
+2. **Ataque DMA fora de banda em RAM física (`redteam-suite/hw-hv-sim/dma-sim`):**
+   - Mapeia (`mmap` com `MAP_SHARED`) o ficheiro de RAM física do guest a partir do exterior do QEMU, localiza a assinatura `"AEGIS_ST"` (`0x54535f5349474541`) filtrando por sessão ativa (`session_id >= 1000` e `--expect-hp 100`, distinguindo a página viva do processo das cópias estáticas no `tmpfs`), aplica escrita direta (`msync`) em `player_hp`, `ammo` e `score`, e confirma a alteração pelo monitor QEMU (`xp /4wx <GPA>`).
+3. **Auditoria IOMMU e lista branca PCIe (`kernel-guard/daemon/src/platform.rs`):**
+   - Inspeciona `/sys/kernel/iommu_groups`, `/proc/cmdline` (`intel_iommu=on` / `amd_iommu=on` / `iommu=force`) e todos os dispositivos em `/sys/bus/pci/devices/*` (`vendor`, `device`, `class` e ligação `iommu_group`), rejeitando explicitamente dispositivos de DMA inesperados como o QEMU `edu` (`1234:11e8`) e `ivshmem` (`1af4:1110`), com suporte opcional a `--pci-allowlist <ficheiro>`.
+   - Expõe o comando `PLATFORM_AUDIT` no socket do daemon, a opção `--audit-platform-only` e dois novos bits autenticados pelo MAC do kernel em `ATTEST_REPORT`: `KERNEL_FLAG_IOMMU_ACTIVE` (`1 << 4`) e `KERNEL_FLAG_PCI_CLEAN` (`1 << 5`).
+4. **Invariantes autoritativos no servidor (`target-app/server/src/main.rs` e `target-app/client/src/main.cpp`):**
+   - Mantém retrocompatibilidade com as Fases 0–6 e introduz três políticas configuráveis:
+     - `AEGIS_STRICT_INVARIANTS=1`: rejeita desincronizações de estado provocadas por adulteração fora de banda em `SHOOT` (`ERR INVARIANT_STATE_DESYNC` seguido de revogação imediata da sessão `ERR SESSION_REVOKED`), aplica cadência mínima entre disparos (`AEGIS_MIN_SHOT_INTERVAL_MS`, `ERR INVARIANT_RATE_LIMIT`) e valida o comando `MOVE <dx> <dy>` contra deslocamentos impossíveis (`AEGIS_MAX_MOVE_STEP`, `ERR INVARIANT_SPEED_HACK`).
+     - `AEGIS_REQUIRE_PLATFORM_CLEAN=1`: exige IOMMU ativo e barramento PCIe limpo durante `ATTEST` (`ERR ATTEST_PLATFORM_UNSAFE`).
+     - `AEGIS_REJECT_HYPERVISOR=1`: recusa sessões que assinalem o bit de telemetria de hipervisor (`ERR ATTEST_HYPERVISOR_DETECTED`).
+5. **Deteção multicamada de hipervisor Ring -1 (`protector/runtime-guard` e `redteam-suite/hw-hv-sim/hv-detect`):**
+   - Combina `CPUID` folha `0x1` (ECX bit 31) e folha `0x40000000` (identificador do fornecedor), leitura de artefactos DMI/SMBIOS (`/sys/class/dmi/id/*`) e cabeçalhos OEM de tabelas ACPI (`/sys/firmware/acpi/tables/{DSDT,FACP,APIC,MCFG}`), e um canal lateral de temporização `RDTSC` + `CPUID` serializado (`lfence; rdtsc; cpuid(0); lfence; rdtsc`) sobre 200–300 amostras comparado com uma linha de base aritmética local.
+   - Em `runtime-guard`, `aegis_guard_check_hypervisor()` reporta telemetria não fatal (`AEGIS_TAMPER_HYPERVISOR`, bit 7 de `guard_flags`, assinado no MAC da VM de bytecode), evitando falsos positivos destrutivos em máquinas virtuais legítimas e deixando a decisão de bloqueio ao servidor.
+
+#### Validação experimental (`make test-phase7` e `make test-all`)
+
+A suite `redteam-suite/test_phase7.sh` (`make test-phase7`, `37 s`) validou de ponta a ponta os dois perfis QEMU e a referência na VM Lima `vz`, complementada pela medição de referência *bare metal* no macOS (Intel Core i5-8257U):
+
+| Cenário testado na Fase 7 | Comportamento observado | Resultado |
+| :--- | :--- | :--- |
+| DMA físico fora de banda (`dma-sim` + monitor `xp`) com pilha Ring 0 ativa | Software `mem-reader` levou `EPERM`, mas `dma-sim` alterou `g_player_state` em `GPA=0x1ecb2280` (`HP=9999`, `AMMO=99`, `SCORE=133700`, `0x0000270f` confirmado via `xp`) com `0` novos alertas Ring 0 e `.text` `CLEAN` | Limite físico comprovado |
+| Invariantes estritos no servidor (`AEGIS_STRICT_INVARIANTS=1`) | Após escrita DMA no cliente atestado, `SHOOT` foi rejeitado com `ERR INVARIANT_STATE_DESYNC` e sessão revogada (`ERR SESSION_REVOKED`); rajada imediata bloqueada (`ERR INVARIANT_RATE_LIMIT DT_MS=10..13`); `move 50 50` bloqueado (`ERR INVARIANT_SPEED_HACK DIST=100 MAX=10`) | Bloqueado no servidor |
+| Auditoria IOMMU/PCIe no perfil `unsafe` (sem IOMMU + `-device edu`) | `PLATFORM_UNSAFE iommu_active=0 iommu_groups=0 pci_clean=0 reasons=IOMMU_INACTIVE\|UNTRUSTED_PCI_DEVICE unexpected=[0000:00:01.0(1234:11e8)]`; servidor rejeitou `ATTEST` com `ERR ATTEST_PLATFORM_UNSAFE` | Detetado e rejeitado |
+| Auditoria IOMMU/PCIe no perfil `iommu` (Intel VT-d virtual ativo) | `PLATFORM_CLEAN iommu_active=1 iommu_groups=2 cmdline_iommu=1 pci_total=4 pci_iommu_bound=4 pci_clean=1`; atestação estrita aceite (`OK ATTESTED`) e jogabilidade funcional (`OK HIT`) | Aprovado |
+| Hipervisor furtivo (`-cpu max,-hypervisor`) vs. deteção multicamada | `hv-detect --cpuid-only` foi enganado (`CLEAN_OR_NATIVE`, `hv_bit31=0`, saída `0`); `hv-detect` completo detetou `STEALTH_HYPERVISOR_DETECTED` (DMI `QEMU`/`SeaBIOS` + ACPI `BOCHS BXPC`, saída `1`) e servidor devolveu `ERR ATTEST_HYPERVISOR_DETECTED` | Evasão derrotada |
+
+A tabela abaixo compara diretamente as medições empíricas de `hv-detect` nos quatro ambientes analisados:
+
+| Ambiente de execução | `CPUID` bit 31 / fornecedor | DMI / ACPI | Base med. | `CPUID` med. (min / p90) | Rácio |
+| :--- | :--- | :--- | :---: | :---: | :---: |
+| Bare metal macOS (Intel i5-8257U) | `0` / `none` | Nenhum | `44` cyc | `116` cyc (`112` / `118`) | `2,6×` |
+| Lima `vz` (Apple VT-x Ring -1) | `1` / `Apple VZ` | `Apple Virtualization Generic Platform` | `22–24` cyc | `6 830–7 712` cyc (`6 662` / `8 632`) | `310×–321×` |
+| QEMU `8.2.2` TCG normal (`-cpu max`) | `1` / `TCGTCGTCGTCG` | `QEMU`/`SeaBIOS` + ACPI `BOCHS BXPC` | `34` cyc | `54` cyc (`52` / `56`) | `1,6×` |
+| QEMU `8.2.2` TCG furtivo (`-cpu max,-hypervisor`) | `0` / `none` | `QEMU`/`SeaBIOS` + ACPI `BOCHS BXPC` | `34–36` cyc | `56` cyc (`54` / `58`) | `1,6×` |
+
+Este contraste revela um resultado experimental importante: num hipervisor assistido por hardware VT-x (Lima `vz`), cada `CPUID` força um *VM-exit* dispendioso (`6 830–7 712` ciclos, mais de `58×` acima dos `116` ciclos nativos), tornando o canal lateral `RDTSC+CPUID` decisivo. Já sob emulação pura por tradução binária (QEMU TCG), o `CPUID` corre em código C sem *VM-exit* de hardware e mede apenas `54–56` ciclos sintéticos — o que demonstra empiricamente por que razão a deteção de hipervisores não pode depender de um único sinal, exigindo correlação entre `CPUID`, temporização e artefactos DMI/ACPI.
+
+A execução integral de `make test-all` concluiu com **8/8 fases aprovadas (Fases 0 a 7)** em `51 s` totais dentro da VM Lima (`6.8.0-155-generic`).
 
 ---
 
@@ -603,9 +659,9 @@ Resta uma fase final do plano Linux (`docs/plan.md`) antes da entrega da versão
 
 Para permitir que tanto utilizadores não técnicos como avaliadores técnicos observem de forma imediata o efeito de cada defesa, o projeto inclui o guião interativo `redteam-suite/demo_attacks.sh` (executável com `make demo` ou com pausas pedagógicas através de `bash redteam-suite/demo_attacks.sh --pause`).
 
-O guião arranca o servidor autoritativo e percorre sequencialmente **doze cenários reais** (Fases 0 a 6). Em cada cenário executa primeiro o ataque contra `aegis-client-baseline` ou contra o comportamento anterior à respetiva mitigação (`[BEFORE]`), mostrando o comprometimento, e logo de seguida repete o mesmo cenário contra a pilha endurecida (`[AFTER]`), terminando com uma explicação curta do motivo técnico (`[WHY]`).
+O guião arranca o servidor autoritativo e percorre sequencialmente **quinze cenários reais** (Fases 0 a 7). Em cada cenário executa primeiro o ataque contra `aegis-client-baseline` ou contra o comportamento anterior à respetiva mitigação (`[BEFORE]`), mostrando o comprometimento, e logo de seguida repete o mesmo cenário contra a pilha endurecida (`[AFTER]`), terminando com uma explicação curta do motivo técnico (`[WHY]`).
 
-| Cenário na demonstração (`make demo`) | Antes (Baseline / Comportamento legado) | Depois (Pilha AegisGuard Fases 1-6) | Mecanismo decisivo |
+| Cenário na demonstração (`make demo`) | Antes (Baseline / Comportamento legado) | Depois (Pilha AegisGuard Fases 1-7) | Mecanismo decisivo |
 | :--- | :--- | :--- | :--- |
 | 1. Patch estático em `verify_license_key()` | `WRONG-KEY` aceite (6 bytes alterados) | Bloqueado com código de saída `42` (`TEXT_HASH`) | Selo SHA-256 de `.text` verificado via `dl_iterate_phdr` |
 | 2. Hooking `LD_PRELOAD` furtivo (`AEGIS_HOOK_UNSET_ENV=1`) | `libhook.so` intercetou `send()` na rede | Bloqueado com código de saída `42` (<code>LD_PRELOAD&#124;SYMBOL_HOOK</code>) | Inspeção de objetos carregados e origem de símbolos via `dlsym`/`dladdr` |
@@ -619,8 +675,11 @@ O guião arranca o servidor autoritativo e percorre sequencialmente **doze cená
 | 10. Evasão à lista branca `.so` (`/lib/../../tmp/...` e `linux-vdso`) | Verificação legada por prefixo/substring reportou `CLEAN` | Bloqueado com código de saída `42` (<code>LD_PRELOAD&#124;SYMBOL_HOOK</code>) | Canonização via `realpath()`, nome `vDSO` exato e `libc.so*` canónico (Fase 6) |
 | 11. Carregamento sem ficheiro (`memfd_create` + `dlopen`) | Biblioteca benigna correu em RAM via `/proc/self/fd/N` (`RESULT=7`) | Detetado pelo LKM (`memfd=1`, `vma_clean=0`) e rejeitado (`ERR ATTEST_VMA_ANOMALY`) | Regra `/memfd:` do LKM Maple Tree ligada à atestação remota (Fases 4–6) |
 | 12. Corrida TOCTOU no arranque (`t=0`) | `/proc/<pid>/mem` abriu sem erro antes de `PROTECT` | Bloqueado em `t=0` com `EPERM` e alerta `AUTO_PROTECTED` sem `PROTECT` manual | Quarto gancho `lsm/bprm_check_security` + mapa `AUTO_PROTECT_INODES` (Fase 6) |
+| 13. Ataque DMA em RAM física fora de banda (QEMU) | `dma-sim` alterou `HP=9999`, `SCORE=133700` com `0` alertas Ring 0; servidor legado aceitou `SHOOT` | Servidor rejeitou (`ERR INVARIANT_STATE_DESYNC`, `RATE_LIMIT`, `SPEED_HACK`) e revogou sessão (`ERR SESSION_REVOKED`) | Invariantes autoritativos no servidor Rust (`AEGIS_STRICT_INVARIANTS=1`, Fase 7) |
+| 14. Barramento PCIe sem IOMMU e placa DMA `edu` (`1234:11e8`) | `0` grupos IOMMU e dispositivo `1234:11e8` detetados como `PLATFORM_UNSAFE` (`ERR ATTEST_PLATFORM_UNSAFE`) | QEMU com Intel VT-d (`intel_iommu=on`, `2` grupos, `4/4` PCIe isolados) reportou `PLATFORM_CLEAN` e `OK ATTESTED` | Auditoria `/sys/kernel/iommu_groups` e lista branca PCIe no `aegis-daemon` (Fase 7) |
+| 15. Hipervisor Ring -1 furtivo (`-cpu max,-hypervisor`) | `hv-detect --cpuid-only` devolveu `CLEAN_OR_NATIVE` (`hv_bit31=0`) | Deteção multicamada expôs `STEALTH_HYPERVISOR_DETECTED` (DMI/ACPI) + pico VT-x (`~7 130` cyc no `vz`); `ERR ATTEST_HYPERVISOR_DETECTED` | Correlação `CPUID` + DMI/ACPI + temporização `RDTSC+CPUID` e política do servidor (Fase 7) |
 
-Ficou definido como regra permanente do projeto que todos os cenários da Fase 7 serão igualmente incorporados nesta demonstração comparativa à medida que forem implementados.
+Os quinze cenários correm integralmente de forma automatizada com `make demo`, permitindo reproduzir cada ataque e cada defesa em menos de dois minutos.
 
 ---
 
@@ -628,38 +687,42 @@ Ficou definido como regra permanente do projeto que todos os cenários da Fase 7
 
 ### 8.1. Métricas de engenharia reversa e desempenho
 
-A tabela seguinte resume os indicadores objetivos recolhidos nas Fases 0 a 6 sobre o mesmo código-fonte do cliente (`target-app/client/src/main.cpp`), compilado com Clang/LLVM `18.1.3` em Ubuntu 24.04 (`x86_64`), o módulo de kernel `aegis_lkm.ko`, os quatro ganchos eBPF LSM e o servidor de atestação em Rust.
+A tabela seguinte resume os indicadores objetivos recolhidos ao longo das Fases 0 a 7 sobre o mesmo código-fonte do cliente (`target-app/client/src/main.cpp`), compilado com Clang/LLVM `18.1.3` em Ubuntu 24.04 (`x86_64`), o módulo de kernel `aegis_lkm.ko`, os quatro ganchos eBPF LSM, o servidor autoritativo em Rust e o laboratório QEMU `8.2.2`.
 
-| Indicador medido | Baseline (Fase 0) | Protegido (Fases 1-6) | Interpretação técnica |
+| Indicador medido | Baseline (Fase 0) | Protegido (Fases 1-7) | Interpretação técnica |
 | :--- | :--- | :--- | :--- |
 | Strings sensíveis em texto limpo (`.rodata`) | `3 / 3` | `0 / 3` | Eliminação de literais diretos na inspeção com `strings` e Ghidra |
 | Instruções em `can_shoot()` | `11` (`3` ramos) | `76` (`20` ramos) | Aumento de `6,9×` em instruções devido ao CFF e predicados opacos |
 | Instruções em `verify_license_key()` | `36` (`8` ramos) | `76` + `624` (`aegis_vm_exec`) | Lógica crítica movida para interpretador virtual com 18 opcodes variáveis e `4/4` auxiliares VM achatados |
 | Instruções em `print_protected_banner()` | `7` (`2` ramos) | `38` (`2` ramos) | Adição da rotina de decifragem em *stack* (`__aegis_decrypt_str`) |
-| Dimensão total da secção `.text` | N/A (Fase 1: `19 872` B) | `33 184` B (Fase 6) | Inclui `runtime-guard` endurecido (`realpath`/parser `/proc`), CFF, VM de bytecode e atestação (`baseline_traps=36`) |
+| Dimensão total da secção `.text` | N/A (Fase 1: `19 872` B) | `36 064` B (Fase 7) | Inclui `runtime-guard` endurecido (`realpath`, parser `/proc` e deteção Ring -1), CFF, VM de bytecode e atestação (`baseline_traps=55`) |
 | Falsos positivos na inspeção LKM VMA | N/A | `0` em `38` VMAs (`7` executáveis) | `[vdso]`, executável principal e bibliotecas em `/lib` e `/usr/lib` validados sem ruído |
+| Latência `RDTSC+CPUID` (Ring -1 vs. nativo) | `116` cyc (macOS *bare metal*) | `6 830–7 712` cyc (Lima `vz` VT-x) | Salto superior a `58×` causado pelo *VM-exit* de hardware; complementado por DMI/ACPI sob emulação TCG (`54–56` cyc) |
 | Tempo da rotina de temporização anti-debug | N/A | `14–55 µs` (execução limpa em VM) | Sobrecarga desprezável no arranque do cliente em utilização normal (`CLOCK_MONOTONIC`) |
-| Taxa de bloqueio/deteção na suite consolidada | `0%` (baseline) | `100%` (`7/7` fases, `12/12` cenários) | Validado em regressão por `make test-all` (`test_phase0.sh`–`test_phase6.sh`) e `make demo` |
+| Taxa de aprovação na suite consolidada | `0%` (baseline) | `100%` (`8/8` fases em `51 s`, `15/15` cenários) | Validado em regressão por `make test-all` (`test_phase0.sh`–`test_phase7.sh`) e `make demo` |
 
-### 8.2. Matriz consolidada de validação (Fases 0 a 6)
+### 8.2. Matriz consolidada de validação (Fases 0 a 7)
 
-| Vetor de ataque | Ferramenta PoC | Estado inicial / legado | Estado após Fase 6 | Fronteira residual |
+| Vetor de ataque | Ferramenta PoC | Estado inicial / legado | Estado após Fase 7 | Fronteira residual |
 | :--- | :--- | :---: | :---: | :--- |
 | Patch estático ELF `.text` (e resselagem local) | `elf-patcher` + `aegis-stamp` | Comprometido | Bloqueado em Ring 3 (saída `42`) e no servidor (`ERR ATTEST_UNTRUSTED_TEXT_HASH`) | Coberto |
-| Extração de segredos e CFG | `strings` / Ghidra | Comprometido | Mitigado (LLVM + VM de 18 opcodes) | Fase 7: análise de limites perante execução simbólica |
+| Extração de segredos e CFG | `strings` / Ghidra | Comprometido | Mitigado (LLVM + VM de 18 opcodes) | Execução simbólica (`angr`) e desvirtualização dedicada |
 | Hooking `LD_PRELOAD`, `/lib/../../tmp/` e `linux-vdso` spoof | `ld-preload-hook` + `legacy-guard-probe` | Comprometido (incl. evasão legada) | Bloqueado em Ring 3 (saída `42`, `realpath()` e `vDSO` exato) | Coberto |
-| Leitura/escrita `/proc/<pid>/mem` e `maps` | `mem-reader` | Comprometido | Bloqueado em Ring 0 (`EPERM` via `lsm/file_open`) | Fase 7: comparação com acesso DMA físico fora de banda |
+| Leitura/escrita `/proc/<pid>/mem` e `maps` | `mem-reader` | Comprometido | Bloqueado em Ring 0 (`EPERM` via `lsm/file_open`) | Coberto em software; DMA físico tratado abaixo |
 | Janela TOCTOU no arranque (`t=0` antes de `PROTECT`) | `test_phase6.sh` / `mem-reader` | `/proc/<pid>/mem` abriu em `t=0` | Auto-protegido em `execve()` por `lsm/bprm_check_security` (`AUTO_PROTECTED`, `EPERM`) | Coberto |
 | `process_vm_readv()`, `gdb -p` e spoofing `TracerPid:0` | PoC syscall / GDB + `legacy-guard-probe` | Comprometido (incl. bypass `TracerPid:0`) | Bloqueado em Ring 0 (`lsm/ptrace_access_check`) e Ring 3 (`\nTracerPid:`, *fail-closed*) | Coberto |
 | Congelamento externo `SIGSTOP` | `kill -STOP` | Comprometido | Bloqueado em Ring 0 (`EPERM` via `lsm/task_kill`) | Coberto |
 | Memória anónima (`RWX`, `W^X`), `/tmp/` e `memfd_create` | `shellcode-injector` + `memfd-probe` | Sem deteção | Detetado em Ring 0 (LKM Maple Tree: `RWX`, `ANON_EXEC`, `UNTRUSTED_PATH`, `MEMFD`) e rejeitado (`ERR ATTEST_VMA_ANOMALY`) | Coberto |
-| Spoofing no socket Unix (`UNPROTECT` / `ATTEST_REPORT`), `rmmod`, replay | `daemon_peercred_probe.py` + `test_phase5.sh` | Socket legado aceitou sem `root` | Bloqueado por `SO_PEERCRED` (`ERR UNAUTHORIZED_PEER`, `ERR ATTEST_PID_MISMATCH`) e servidor Rust | Fase 7: extração de chaves por `root` persistente / Ring -1 |
+| Spoofing no socket Unix (`UNPROTECT` / `ATTEST_REPORT`), `rmmod`, replay | `daemon_peercred_probe.py` + `test_phase5.sh` | Socket legado aceitou sem `root` | Bloqueado por `SO_PEERCRED` (`ERR UNAUTHORIZED_PEER`, `ERR ATTEST_PID_MISMATCH`) e servidor Rust | Extração de chaves por `root` persistente / BYOVD |
+| Adulteração DMA em RAM física fora de banda (QEMU) | `hw-hv-sim/dma-sim` + monitor `xp` | Alterou `HP=9999`, `SCORE=133700` com `0` alertas Ring 0 | Servidor (`AEGIS_STRICT_INVARIANTS=1`) rejeita `ERR INVARIANT_STATE_DESYNC`, `RATE_LIMIT` e `SPEED_HACK` (`ERR SESSION_REVOKED`) | Leituras passivas de estado visível (Fog of War na Parte 2) |
+| Barramento PCIe sem IOMMU e dispositivo DMA não autorizado | QEMU `unsafe` (`-device edu` `1234:11e8`) vs. `iommu` | `0` grupos IOMMU; placa `edu` sem deteção | `PLATFORM_AUDIT` assinala `IOMMU_INACTIVE\|UNTRUSTED_PCI_DEVICE` (`ERR ATTEST_PLATFORM_UNSAFE`); VT-d (`2` grupos) passa (`OK ATTESTED`) | FPGA bare-metal com IDs PCIe falsificados |
+| Hipervisor Ring -1 e evasão *stealth* de `CPUID` | `hw-hv-sim/hv-detect` (`-cpu max,-hypervisor`) | Verificação `CPUID` isolada devolveu `CLEAN_OR_NATIVE` | Deteção multicamada (`CPUID` + DMI/ACPI + `RDTSC+CPUID` VT-x) expõe `STEALTH_HYPERVISOR_DETECTED` (`ERR ATTEST_HYPERVISOR_DETECTED`) | Hipervisor com compensação de TSC + firmware falsificado |
 
 ### 8.3. Reavaliação qualitativa do risco
 
-Mantendo exatamente a escala da secção 4.2 (P × I, de 1 a 25), a tabela abaixo compara o risco inicial (Fase 0) com o risco residual após a conclusão das Fases 1 a 6.
+Mantendo exatamente a escala da secção 4.2 (P × I, de 1 a 25), a tabela abaixo compara o risco inicial (Fase 0) com o risco residual final após a conclusão das Fases 1 a 7.
 
-| ID | Risco | Inicial (Fase 0) | Após Fase 6 | Fundamento da redução (ou motivo da manutenção) |
+| ID | Risco | Inicial (Fase 0) | Final (Após Fase 7) | Fundamento da redução (ou motivo da manutenção) |
 | :--- | :--- | :---: | :---: | :--- |
 | R1 | Alteração estática em `.text` (incluindo resselagem) | 5 × 4 = 20 (crítico) | 1 × 3 = 3 (baixo) | Selo SHA-256 local aliado à lista branca `.text` no servidor e MAC da VM (256 bits) impede até binários resselados |
 | R2 | Leitura/escrita externa na RAM (`proc`/`vm_rw`/TOCTOU) | 5 × 5 = 25 (crítico) | 1 × 3 = 3 (baixo) | Bloqueado em Ring 0 desde `t=0` por `lsm/bprm_check_security` + `file_open` + `ptrace_access_check`, com `SO_PEERCRED` a impedir `UNPROTECT` externo |
@@ -668,28 +731,35 @@ Mantendo exatamente a escala da secção 4.2 (P × I, de 1 a 25), a tabela abaix
 | R5 | Depuração ao vivo (`gdb -p`, `0xCC`, `TracerPid:0`, `SIGSTOP`) | 4 × 4 = 16 (alto) | 1 × 3 = 3 (baixo) | Cobertura dupla em Ring 3 (`0xCC`, `\nTracerPid:` *fail-closed*, timing) e Ring 0 (`ptrace_access_check`, `task_kill`, `bprm_check_security`) |
 | R6 | Injeção em memória anónima (`RWX` / `W^X` / `memfd:`) | 3 × 5 = 15 (alto) | 1 × 3 = 3 (baixo) | LKM `/dev/aegis` deteta e valida de ponta a ponta `RWX`, `W^X`, `/tmp/`, `/memfd:` (`memfd_create` + `dlopen`) e `(deleted)`, rejeitando no servidor (`ERR ATTEST_VMA_ANOMALY`) |
 | R7 | Execução com daemon/LKM desligado, spoofing de socket ou replay | 4 × 5 = 20 (crítico) | 1 × 3 = 3 (baixo) | Atestação remota com nonce único, MAC do daemon protegido por `SO_PEERCRED` (sem spoofing entre PIDs) e MAC da VM |
-| R8 | Ataques fora de banda (DMA físico / hipervisor Ring -1) | 2 × 5 = 10 (alto) | 2 × 5 = 10 (alto) | Fora do alcance de Ring 0 puro; será estudado e mitigado parcialmente na Fase 7 (IOMMU, `CPUID`/`RDTSC`, autoridade do servidor) |
+| R8 | Ataques fora de banda (DMA físico / hipervisor Ring -1) | 2 × 5 = 10 (alto) | 2 × 3 = 6 (médio-baixo) | A auditoria IOMMU/PCIe, a deteção multicamada de hipervisor e os invariantes autoritativos no servidor neutralizam alterações de estado e exposição óbvia; leituras passivas via hardware dedicado permanecem fora do alcance puro de Ring 0 |
 
 ---
 
-## 9. Limitações atuais e fronteiras de confiança
+## 9. Modelo de ameaças, limitações e fronteiras de confiança
 
-Um relatório técnico rigoroso precisa de declarar claramente o que o sistema ainda não resolve e aquilo que nenhum software de defesa consegue eliminar por completo:
+O modelo de ameaças completo encontra-se documentado em inglês em `docs/threat-model.md`, estruturando o adversário em quatro patamares crescentes: analista estático *offline* (T1), processo local Ring 3 com o mesmo UID (T2), utilizador `root` local (T3) e atacante de hardware ou hipervisor em Ring -1 (T4). Em termos de fronteiras de confiança, apenas o servidor autoritativo em Rust é considerado totalmente confiável; o espaço de utilizador do cliente é tratado como hostil e o próprio núcleo do cliente é verificado continuamente por atestação remota e auditoria de plataforma.
 
-- **Chaves simétricas em laboratório:** na implementação atual das Fases 5 e 6, a chave do daemon (`AEGIS_DAEMON_KEY`) e o segredo da VM de bytecode são chaves simétricas embutidas para fins pedagógicos. Num produto comercial em produção, a atestação usaria provisionamento de chaves por sessão com TLS mútuo e raiz de confiança em hardware (TPM 2.0) para dificultar a extração da chave por um atacante com privilégios `root` persistentes.
-- **Privilégio `root` local e auto-proteção por inode:** embora `SO_PEERCRED` bloqueie qualquer processo sem privilégios e `lsm/bprm_check_security` elimine a janela TOCTOU para o binário oficial registado em `AUTO_PROTECT_INODES`, um atacante que já detenha privilégios `root` persistentes no sistema pode descarregar módulos ou alterar políticas antes do arranque (o que continua a ser detetado no servidor na atestação, mas não pode ser impedido localmente sem Secure Boot e cadeia de confiança assinada).
-- **Limites inerentes da ofuscação em espaço de utilizador:** ofuscação de compilador e máquinas virtuais de bytecode não criam sigilo matemático absoluto; aumentam o custo em horas de engenharia reversa. Ferramentas de análise simbólica (como `angr`) ou rastreamento dinâmico dedicado conseguem, com esforço suficiente, reconstruir a lógica virtualizada.
-- **Fronteira física (DMA e hipervisores):** qualquer defesa que corra em Ring 0 depende da integridade do kernel e do hardware subjacente. Leituras diretas à RAM por dispositivos DMA sem isolamento IOMMU ou introspeção feita por um hipervisor em Ring -1 permanecem invisíveis aos ganchos LSM tradicionais, reforçando a necessidade de manter a autoridade crítica de negócio no servidor.
+Um relatório técnico rigoroso precisa de declarar explicitamente o que o sistema continua a não resolver e o que nenhum software defensivo consegue eliminar por completo:
+
+- **Chaves simétricas em laboratório e extração por `root` persistente:** `AEGIS_DAEMON_KEY` e `VM_SESSION_SECRET` são chaves simétricas de 64 bits configuradas para transparência didática. Um atacante com privilégios `root` persistentes pode ler a memória do `aegis-daemon` e extrair `AEGIS_DAEMON_KEY` para forjar respostas `ATTEST_REPORT`. Em produção, este risco mitiga-se com chaves assimétricas ancoradas em hardware (TPM 2.0 Quote), mTLS com chaves efémeras de sessão e análise comportamental contínua no servidor.
+- **Rootkits pré-arranque, SMM (Ring -2) e drivers assinados maliciosos (BYOVD):** quem controla o arranque UEFI antes da inicialização de `lsm=...,bpf`, compromete o modo SMM ou carrega um driver assinado vulnerável (*Bring Your Own Vulnerable Driver*) partilha ou supera o privilégio Ring 0, podendo desativar ganchos ou falsificar respostas do LKM. A mitigação exige Secure Boot, *kernel lockdown* (`confidentiality`), assinatura obrigatória de módulos (`CONFIG_MODULE_SIG_FORCE`) e arranque medido via TPM.
+- **Hardware FPGA DMA com IDs PCIe falsificados:** embora o IOMMU (`intel_iommu=on`) restrinja o acesso arbitrário à RAM física e a lista branca PCIe detete placas inesperadas como o dispositivo `edu` (`1234:11e8`), uma placa FPGA real que emule o `vendor:device` de uma placa de rede legítima contorna verificações estáticas baseadas apenas em `sysfs`. Para leituras passivas de memória (como *wallhacks*), a defesa definitiva consiste em não enviar ao cliente dados fora da linha de visão (*Fog of War* no servidor, previsto na Parte 2).
+- **Análise simbólica e desvirtualização da VM de bytecode:** o plugin LLVM 18 e a VM de 18 *opcodes* aleatórios elevam significativamente o esforço de engenharia reversa estática, mas não oferecem segredo criptográfico absoluto; com esforço dedicado, execução simbólica (`angr`, Triton) ou rastreamento dinâmico conseguem reconstruir a lógica virtualizada.
+- **Compensação de TSC em Ring -1 e cheats externos de visão computacional / HID:** um hipervisor personalizado pode ajustar `IA32_TSC_ADJUST` para mascarar a latência de `CPUID` (como se observou analogamente nos `54–56` ciclos sintéticos do QEMU TCG), e dispositivos externos de captura HDMI aliados a emuladores USB nunca tocam na RAM nem no kernel do cliente. Contra estas classes, a linha final de defesa é estatística e comportamental no servidor autoritativo.
 
 ---
 
-## 10. Conclusões preliminares
+## 10. Conclusões finais
 
-Nas sete etapas já concluídas (Fases 0 a 6), o projeto AegisGuard completou não só a arquitetura de defesa em profundidade em Linux, unindo proteção de binários em Ring 3, bloqueio e inspeção de memória em Ring 0 e verificação criptográfica no servidor autoritativo, como também um ciclo real de validação adversária (*Purple Team*).
+Com a conclusão das oito etapas planeadas (Fases 0 a 7), a Parte 1 do projeto AegisGuard atingiu integralmente os seus objetivos iniciais: desenhar, construir e validar experimentalmente uma arquitetura completa de defesa em profundidade em Linux que une proteção de binários em Ring 3, bloqueio e inspeção em Ring 0, atestação remota criptográfica, auditoria de plataforma e autoridade estrita no servidor.
 
-Os resultados experimentais mostram como cada camada cobre o ponto cego da anterior e como a auditoria ofensiva fortalece o sistema. O `runtime-guard` (Fase 1) travou o patch estático e o hooking furtivo. O plugin LLVM 18 e a máquina virtual de bytecode (Fase 2) removeram os segredos em texto limpo e ofuscaram o fluxo de controlo no Ghidra. Os ganchos eBPF LSM em Rust/Aya (Fase 3) bloquearam em Ring 0 o acesso externo à RAM, o `gdb -p` e o `SIGSTOP`, enquanto o módulo LKM `aegis_lkm.ko` (Fase 4) percorreu a Maple Tree de `mm_struct` para detetar páginas `RWX`, `W^X`, bibliotecas em `/tmp/` e mapeamentos `/memfd:` sem falsos positivos. A atestação remota (Fase 5) fechou o ciclo de confiança no servidor. Por fim, a Fase 6 provou cinco evasões reais e endureceu cada camada correspondente com `SO_PEERCRED`, análise estrita de `/proc/self/status`, canonização `realpath()`, validação de `memfd_create` e auto-proteção no `execve()` via `lsm/bprm_check_security`, atingindo 100% de aprovação em `make test-all` (Fases 0–6) e nos 12 cenários de `make demo`.
+Os resultados experimentais confirmam que nenhuma camada isolada é suficiente, mas a sua combinação fecha sistematicamente as lacunas de cada mecanismo:
 
-Resta apenas a Fase 7 (laboratório QEMU dedicado à fronteira física de DMA e hipervisores em Ring -1 e modelo de ameaças final), que encerrará a Parte 1 e produzirá a versão `v1.0` deste relatório.
+1. **Ring 3 (`runtime-guard`, LLVM 18 e VM de bytecode — Fases 1, 2 e 6):** travou patches estáticos, eliminou `3/3` literais sensíveis em `.rodata`, expandiu `can_shoot()` em `6,9×`, virtualizou a validação de licença e o cálculo de tokens em 18 *opcodes* aleatórios por build e resistiu a evasões de `LD_PRELOAD` e `TracerPid:0` após endurecimento com `realpath()` e análise *fail-closed* de `/proc/self/status`.
+2. **Ring 0 (eBPF LSM em Rust/Aya e LKM Maple Tree em C — Fases 3, 4 e 6):** bloqueou `/proc/<pid>/mem`, `/proc/<pid>/maps`, `process_vm_readv()`, `gdb -p` e `SIGSTOP` com `-EPERM` desde o instante `t=0` do `execve()` (`lsm/bprm_check_security`), detetou `RWX`, `W^X`, bibliotecas em `/tmp/` e carregamentos sem ficheiro `memfd_create` sem falsos positivos em `38` VMAs, e protegeu o canal de controlo do daemon com `SO_PEERCRED`.
+3. **Atestação remota, fronteira física e servidor autoritativo (Fases 5 e 7):** fechou o ciclo de confiança contra resselagem local, remoção do LKM (`rmmod`) e repetição de pacotes; demonstrou em QEMU o limite físico real onde acessos DMA alteram a RAM com `0` alertas em Ring 0; e validou contramedidas práticas — auditoria Intel VT-d IOMMU/PCIe (`PLATFORM_CLEAN` vs. `1234:11e8`), deteção multicamada de hipervisor Ring -1 (`116` cyc nativo vs. `6 830–7 712` cyc VT-x e deteção de `-cpu max,-hypervisor` via DMI/ACPI) e invariantes autoritativos no servidor (`ERR INVARIANT_STATE_DESYNC`, `RATE_LIMIT`, `SPEED_HACK`).
+
+Toda a pilha foi validada em regressão contínua com **100% de aprovação** em `make test-all` (`8/8` fases em `51 s`) e nos **15 cenários comparativos** (`[BEFORE] -> [AFTER] -> [WHY]`) de `make demo`. Como trabalho futuro, o documento `docs/part2-roadmap.md` delineia a Parte 2 do projeto: portar a camada de kernel para Windows x64 (driver KMDF `aegis-driver.sys` com `ObRegisterCallbacks` e inspeção VAD), evoluir a aplicação-alvo para um jogo gráfico 2D/3D com *Fog of War* no servidor e construir um painel web de telemetria em tempo real.
 
 ---
 
@@ -712,3 +782,9 @@ Resta apenas a Fase 7 (laboratório QEMU dedicado à fronteira física de DMA e 
 [8] Lima Project, «Lima: Linux virtual machines on macOS». [Em linha]. Disponível em: https://lima-vm.io/docs/
 
 [9] The Linux Kernel Development Community, «Maple Tree and Memory Management APIs (`vma_iterator`, `mmap_read_lock`)», kernel.org. [Em linha]. Disponível em: https://docs.kernel.org/core-api/maple_tree.html
+
+[10] Intel Corporation, «Intel 64 and IA-32 Architectures Software Developer's Manual, Vol. 2A/3C (CPUID, RDTSC and VMX Transitions)» e «Intel Virtualization Technology for Directed I/O (VT-d) Architecture Specification». [Em linha]. Disponível em: https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html
+
+[11] QEMU Project, «QEMU Documentation: Q35 Virtual Intel VT-d IOMMU, Memory Backends and Educational PCI DMA Device (`edu`)». [Em linha]. Disponível em: https://www.qemu.org/docs/master/specs/edu.html
+
+[12] The Linux Kernel Development Community, «IOMMU Userspace & Sysfs Documentation (`iommu_groups`, `intel_iommu`)», kernel.org. [Em linha]. Disponível em: https://docs.kernel.org/driver-api/iommu.html

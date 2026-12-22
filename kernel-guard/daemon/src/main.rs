@@ -1,9 +1,10 @@
 mod lkm;
+mod platform;
 
 use std::env;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use aegis_common::{
@@ -29,6 +30,7 @@ struct SharedMaps {
     stats: PerCpuArray<MapData, AegisKernelStats>,
     daemon_key: u64,
     strict_peercred: bool,
+    pci_allowlist: Option<PathBuf>,
 }
 
 fn aggregate_stats(stats: &PerCpuArray<MapData, AegisKernelStats>) -> Result<AegisKernelStats, aya::maps::MapError> {
@@ -105,6 +107,8 @@ const KERNEL_FLAG_EBPF_ACTIVE: u64 = 1 << 0;
 const KERNEL_FLAG_PID_PROTECTED: u64 = 1 << 1;
 const KERNEL_FLAG_LKM_ACTIVE: u64 = 1 << 2;
 const KERNEL_FLAG_VMA_CLEAN: u64 = 1 << 3;
+const KERNEL_FLAG_IOMMU_ACTIVE: u64 = 1 << 4;
+const KERNEL_FLAG_PCI_CLEAN: u64 = 1 << 5;
 
 fn hash_mix64(acc: u64, data: u64) -> u64 {
     let mut mixed = (acc ^ data).wrapping_mul(0x0000_0100_0000_01b3);
@@ -292,6 +296,17 @@ async fn handle_control_client(stream: UnixStream, maps: Arc<Mutex<SharedMaps>>)
                 Ok(Err(e)) => format!("OK LKM_UNLOADED reason={e}"),
                 Err(e) => format!("OK LKM_UNLOADED reason={e}"),
             },
+            "PLATFORM_AUDIT" => {
+                let allowlist = { maps.lock().await.pci_allowlist.clone() };
+                match tokio::task::spawn_blocking(move || {
+                    platform::audit_platform(allowlist.as_deref())
+                })
+                .await
+                {
+                    Ok(rep) => platform::format_platform_audit(&rep),
+                    Err(e) => format!("ERR PLATFORM_AUDIT_FAILED {e}"),
+                }
+            }
             "ATTEST_REPORT" => {
                 let pid_opt = parts.get(1).and_then(|s| s.parse::<u32>().ok());
                 let nonce_opt = parts.get(2).and_then(|s| parse_u64_hex_or_dec(s));
@@ -304,7 +319,7 @@ async fn handle_control_client(stream: UnixStream, maps: Arc<Mutex<SharedMaps>>)
                             );
                             "ERR ATTEST_PID_MISMATCH".to_string()
                         } else {
-                            let (is_protected, total_blocked, daemon_key) = {
+                            let (is_protected, total_blocked, daemon_key, allowlist) = {
                                 let mut guard = maps.lock().await;
                                 prune_dead_pids(&mut guard);
                                 let prot = guard.protected_pids.get(&pid, 0).is_ok();
@@ -316,12 +331,26 @@ async fn handle_control_client(stream: UnixStream, maps: Arc<Mutex<SharedMaps>>)
                                             .saturating_add(st.blocked_signals)
                                     })
                                     .unwrap_or(0);
-                                (prot, blocked, guard.daemon_key)
+                                (prot, blocked, guard.daemon_key, guard.pci_allowlist.clone())
                             };
 
                             let mut kflags: u64 = KERNEL_FLAG_EBPF_ACTIVE;
                             if is_protected {
                                 kflags |= KERNEL_FLAG_PID_PROTECTED;
+                            }
+
+                            let plat_rep = tokio::task::spawn_blocking(move || {
+                                platform::audit_platform(allowlist.as_deref())
+                            })
+                            .await
+                            .ok();
+                            let iommu_active = plat_rep.as_ref().map(|r| r.iommu_active).unwrap_or(false);
+                            let pci_clean = plat_rep.as_ref().map(|r| r.pci_clean).unwrap_or(false);
+                            if iommu_active {
+                                kflags |= KERNEL_FLAG_IOMMU_ACTIVE;
+                            }
+                            if pci_clean {
+                                kflags |= KERNEL_FLAG_PCI_CLEAN;
                             }
 
                             let mut lkm_ok = false;
@@ -363,13 +392,15 @@ async fn handle_control_client(stream: UnixStream, maps: Arc<Mutex<SharedMaps>>)
                             kflags |= blocked_packed;
                             let kmac = compute_kernel_attest_mac(daemon_key, nonce, pid, kflags);
                             format!(
-                                "ATTEST_REPORT pid={} flags=0x{:016x} kmac=0x{:016x} ebpf=1 protected={} lkm={} vma_clean={}",
+                                "ATTEST_REPORT pid={} flags=0x{:016x} kmac=0x{:016x} ebpf=1 protected={} lkm={} vma_clean={} iommu={} pci_clean={}",
                                 pid,
                                 kflags,
                                 kmac,
                                 if is_protected { 1 } else { 0 },
                                 if lkm_ok { 1 } else { 0 },
-                                if vma_clean { 1 } else { 0 }
+                                if vma_clean { 1 } else { 0 },
+                                if iommu_active { 1 } else { 0 },
+                                if pci_clean { 1 } else { 0 }
                             )
                         }
                     }
@@ -450,6 +481,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut initial_allowed: Vec<u32> = Vec::new();
     let mut initial_protect_execs: Vec<String> = Vec::new();
     let mut strict_peercred = true;
+    let mut pci_allowlist: Option<PathBuf> = None;
+    let mut audit_platform_only = false;
 
     let args: Vec<String> = env::args().collect();
     let mut i = 1;
@@ -487,12 +520,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 i += 1;
                 initial_protect_execs.push(args[i].clone());
             }
+            "--pci-allowlist" if i + 1 < args.len() => {
+                i += 1;
+                pci_allowlist = Some(PathBuf::from(args[i].clone()));
+            }
+            "--audit-platform-only" => {
+                audit_platform_only = true;
+            }
             "--insecure-legacy-socket" => {
                 strict_peercred = false;
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: {} [--ebpf <path>] [--socket <unix-sock>] [--protect-pid <pid>] [--allow-pid <pid>] [--protect-exec <bin-path>] [--insecure-legacy-socket]",
+                    "Usage: {} [--ebpf <path>] [--socket <unix-sock>] [--protect-pid <pid>] [--allow-pid <pid>] [--protect-exec <bin-path>] [--pci-allowlist <file>] [--insecure-legacy-socket]",
                     args[0]
                 );
                 return Ok(());
@@ -503,6 +543,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         i += 1;
+    }
+
+    if audit_platform_only {
+        let rep = platform::audit_platform(pci_allowlist.as_deref());
+        println!("{}", platform::format_platform_audit(&rep));
+        if rep.iommu_active && rep.pci_clean {
+            return Ok(());
+        } else {
+            std::process::exit(1);
+        }
     }
 
     // Verify BPF LSM is active in the kernel before loading
@@ -587,6 +637,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         stats,
         daemon_key,
         strict_peercred,
+        pci_allowlist,
     }));
 
     // Bind Unix control socket. Clients connect as non-root for self-PID ATTEST_REPORT,
